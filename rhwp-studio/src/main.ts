@@ -2784,12 +2784,15 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
                       }
                     }
                   }
-                  cells.push({ cellIdx: ci, row, col, rowSpan, colSpan, paraCount: cpc, text: text.trim(), hasObject, color, italic, nested: nested.length ? nested : undefined });
+                  // [genDOC patch 0020 / BAC-2287] rawText: trim 전 글자. coedit 이 엔진 위치(글자 오프셋)를 계산할 때만 쓴다 —
+                  // text 는 trim 돼 앞 공백이 있는 칸에서 위치가 한 칸 밀렸다. autoDraft 등은 기존 text 를 그대로 쓴다.
+                  cells.push({ cellIdx: ci, row, col, rowSpan, colSpan, paraCount: cpc, text: text.trim(), rawText: text, hasObject, color, italic, nested: nested.length ? nested : undefined });
                 }
                 regions.push({ kind: 'table', sec: s, para: p, ctrlIdx: c, rows: dims.rowCount, cols: dims.colCount, cells });
               }
               // 본문 문단 텍스트(맥락·앵커용).
-              const text = (wasm.getTextRange(s, p, 0, 400) ?? '').trim();
+              const rawText = wasm.getTextRange(s, p, 0, 400) ?? ''; // [genDOC patch 0020] trim 전(coedit 위치용)
+              const text = rawText.trim();
               // [genDOC patch 0043 / BAC-865] 본문 문단도 첫 글자 서식을 노출한다. 양식의 placeholder 는
               // 전부 파란색(#0000ff)+기울임이고 실제 라벨·안내문은 검정이라, 이게 "여기 채우세요"의
               // 원본 표식이다. 서술 항목(문제인식·실현가능성·성장전략·팀구성)은 표가 아니라 본문
@@ -2800,7 +2803,7 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
                 bColor = (bprops.textColor ?? '').toLowerCase();
                 bItalic = bprops.italic === true;
               } catch { /* 서식 못 읽으면 빈 값 */ }
-              regions.push({ kind: 'body', sec: s, para: p, text, color: bColor, italic: bItalic });
+              regions.push({ kind: 'body', sec: s, para: p, text, rawText, color: bColor, italic: bItalic });
             }
           }
           reply({ regions });
