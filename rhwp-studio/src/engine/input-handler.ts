@@ -4,6 +4,7 @@ import { isCharFormatError, CharFormatRecoveryError } from '@/core/char-format-e
 import type { DeferredFocusedPagePatch } from '@/core/wasm-bridge';
 import { EventBus } from '@/core/event-bus';
 import { CursorState } from './cursor';
+import { isGuideBoxAtPath, deleteGuideBox } from './guide-box';
 import { CaretRenderer } from './caret-renderer';
 import { resolveGlyphStartRect, isCompositionBoxRepresentable } from './line-start-affinity';
 import { FieldMarkerRenderer } from './field-marker-renderer';
@@ -39,7 +40,7 @@ import type { CommandPalette } from '@/ui/command-palette';
 import type { CellSelectionRenderer } from './cell-selection-renderer';
 import type { TableObjectRenderer } from './table-object-renderer';
 import type { TableResizeRenderer, BorderEdge } from './table-resize-renderer';
-import type { CellBbox, CellPathLike } from '@/core/types';
+import type { CellBbox, CellPathLike, CellPathEntry } from '@/core/types';
 import { showConfirm } from '@/ui/confirm-dialog';
 import * as _mouse from './input-handler-mouse';
 import * as _table from './input-handler-table';
@@ -6362,11 +6363,11 @@ export class InputHandler {
       const ref = this.cursor.getSelectedTableRef();
       if (!ref) return;
       if (ref.cellPath && ref.cellPath.length > 1) {
-        // [genDOC BAC-2677] 중첩 표는 지우지 않는다. 조용히 선택만 풀면 「지워지지 않는다」로 보여 이유를 알린다.
-        window.parent?.postMessage({ type: 'gendoc:rhwp:notice', text: '표 안에 든 표는 지울 수 없어요. 칸 안의 글만 지워 주세요' }, '*');
+        // [genDOC BAC-2677 / FE-1893] 중첩 표: 「삭제 후 제출」류 안내 상자만 지우고, 나머지는 막고 이유를 알린다.
         this.cursor.moveOutOfSelectedTable();
         this.eventBus.emit('table-object-selection-changed', false);
         this.updateCaret();
+        this.deleteNestedTableOrNotice(ref.sec, ref.ppi, ref.cellPath);
         return;
       }
       this.cursor.moveOutOfSelectedTable();
@@ -6380,6 +6381,24 @@ export class InputHandler {
     if (this.cursor.hasSelection()) {
       this.deleteSelection();
     }
+  }
+
+  /** [genDOC patch 0032 / FE-1893] 중첩 표 삭제 요청 — 안내 상자(「삭제 후 제출」·「작성 요령」류)만 지운다(Ctrl+Z 가능).
+   *  그 밖의 중첩 표는 flat 인덱스가 바깥 표를 가리키는 문제가 있어 막고 한 줄로 이유를 알린다. path = 중첩 표 안 한 칸의 경로. */
+  deleteNestedTableOrNotice(sec: number, ppi: number, path: CellPathEntry[]): void {
+    if (path.length === 2 && isGuideBoxAtPath(this.wasm as any, sec, ppi, path)) {
+      const parent = path.slice(0, -1);
+      const inner = path[path.length - 1].controlIndex;
+      this.executeOperation({ kind: 'snapshot', operationType: 'deleteTable', operation: (wasm: WasmBridge) => {
+        deleteGuideBox(wasm as any, sec, ppi, parent, inner);
+        return {
+          sectionIndex: sec, paragraphIndex: ppi, parentParaIndex: ppi,
+          controlIndex: parent[0].controlIndex, cellIndex: parent[0].cellIndex, cellParaIndex: parent[0].cellParaIndex, charOffset: 0,
+        } as DocumentPosition;
+      }});
+      return;
+    }
+    window.parent?.postMessage({ type: 'gendoc:rhwp:notice', text: '표 안에 든 표는 지울 수 없어요. 칸 안의 글만 지워 주세요' }, '*');
   }
 
   /** 전체 선택 (커맨드 시스템용) */

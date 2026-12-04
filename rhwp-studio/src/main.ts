@@ -3098,6 +3098,20 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
           reply(undefined, e?.message || String(e));
         }
         break;
+      // [genDOC patch 0032 / FE-1893] 작성 요령 상자 일괄 지우기 — 플래그(?guideBoxBulk=1)가 꺼져 있으면 {ok:false,reason:'disabled'}.
+      // 확인 대화상자는 명령이 띄운다(params.skipConfirm 으로 생략 가능 — 호스트가 자체 확인창을 쓸 때).
+      case 'deleteGuideBoxes': {
+        await initPromise;
+        const res = await new Promise<{ ok: boolean; count?: number; reason?: string }>((resolve) => {
+          const r = dispatcher.dispatchWithResult('gendoc:guide-boxes-delete', {
+            skipConfirm: params?.skipConfirm === true,
+            onDone: (n: number) => resolve({ ok: true, count: n }),
+          });
+          if (!r.ok) resolve({ ok: false, reason: r.reason });
+        });
+        reply(res);
+        break;
+      }
       case 'reflowDocument': {
         // BAC-371(genDOC) — 호스트(autoDraft)가 대량 삽입 후 호출. 문서 전체를 강제 재배치(모든
         // 문단 lineseg 재계산 + vpos 0부터 재정렬 + recompose + paginate)해서 페이지 과다분할을 한 번에

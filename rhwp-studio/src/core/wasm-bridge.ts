@@ -2497,6 +2497,12 @@ export class WasmBridge {
     );
   }
 
+  /** [genDOC patch 0032] 칸 안 중첩 표 삭제 (by_path). parentPathJson = 그 표를 품은 칸 경로, innerControlIdx = 칸 문단 안 표 컨트롤 번호. */
+  deleteCellTableControlByPath(sec: number, parentPara: number, parentPathJson: string, innerControlIdx: number): { ok: boolean } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse((this.doc as any).deleteCellTableControlByPath(sec, parentPara, parentPathJson, innerControlIdx));
+  }
+
   createShapeControl(params: Record<string, unknown>): { ok: boolean; paraIdx: number; controlIdx: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.createShapeControl(JSON.stringify(params)));
