@@ -2838,6 +2838,33 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
       }
       // [genDOC QA 10/28 IBK] 본문 문단마다 컨트롤(그림·도형·글상자·표·필드·각주·메모 등) 수 — 읽기 전용.
       // 호스트가 빈 문단을 지우기 전에 개체가 붙은 문단을 건너뛰는 데 쓴다. 못 읽은 문단은 null(호스트는 지우지 않는다).
+      // [genDOC QA 10/28 IBK] 쪽 한도 맞추기 — 자동 초안이 넣은 도식 그림만 지운다. 그림 description 의 [dgm:<id>] 마커로
+      // 찾으므로 양식에 원래 있던 그림·개체는 건드리지 않는다. 본문 문단의 그림 컨트롤만 본다(표 칸 안 그림 제외).
+      case 'deleteDiagramPictures': {
+        await initPromise;
+        const s = Number(params?.sec ?? 0);
+        const ids: string[] = Array.isArray(params?.ids) ? params.ids.map(String).filter(Boolean) : [];
+        const deleted: Array<{ id: string; para: number }> = [];
+        try {
+          const total = Number((wasm as any).getParagraphCount(s));
+          for (let p = total - 1; p >= 0 && ids.length; p--) {
+            let n = 0;
+            try { n = JSON.parse((wasm as any).doc?.getControlTextPositions(s, p) ?? '[]').length; } catch { n = 0; }
+            for (let ci = n - 1; ci >= 0; ci--) {
+              let desc = '';
+              try { desc = String(((wasm as any).getPictureProperties(s, p, ci) as any)?.description ?? ''); } catch { continue; }
+              const id = ids.find((x) => desc.includes(`[dgm:${x}]`));
+              if (!id) continue;
+              const r = (wasm as any).deletePictureControl(s, p, ci);
+              if (r?.ok) deleted.push({ id, para: p });
+            }
+          }
+          reply({ deleted });
+        } catch (e: any) {
+          reply({ deleted, error: e?.message || String(e) });
+        }
+        break;
+      }
       case 'getParagraphControlCounts': {
         await initPromise;
         const s = Number(params?.sec ?? 0);
