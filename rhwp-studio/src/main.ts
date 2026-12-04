@@ -3000,6 +3000,27 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
         }
         break;
       }
+      // [genDOC patch 0024 / FE-1737 후속] 중첩 표 통째 삭제 — path 는 getFormSkeleton nested[].path 그대로(중첩 칸 경로).
+      // 마지막 원소의 controlIndex 가 그 칸이 든 표의 (칸 문단 안) 컨트롤 번호, 앞 원소들이 그 표를 품은 칸의 경로다.
+      // 엔진에 이미 있는 deleteCellTableControlByPath 를 호스트 RPC 로 연다. 「제출 시 삭제」 안내 상자(작성 요령·세부 가이드) 틀이
+      // 글만 비우면 쪽을 먹고 남았다. 호출자(autoDraft)가 안내 상자인지 판정한다.
+      case 'deleteNestedTable': {
+        await initPromise;
+        try {
+          const s = Number(params?.sec ?? 0);
+          const parentPara = Number(params?.parentPara ?? 0);
+          const path: Array<{ controlIndex: number; cellIndex: number; cellParaIndex: number }> = Array.isArray(params?.path) ? params.path : [];
+          if (path.length < 2) { reply(undefined, 'path 는 중첩 칸 경로(2단 이상)여야 합니다'); break; }
+          const parent = path.slice(0, -1);
+          const inner = Number(path[path.length - 1].controlIndex);
+          const r = JSON.parse(String((wasm as any).doc.deleteCellTableControlByPath(s, parentPara, JSON.stringify(parent), inner)));
+          if (r?.ok) eventBus.emit('document-changed');
+          reply({ ok: r?.ok === true });
+        } catch (e: any) {
+          reply(undefined, e?.message || String(e));
+        }
+        break;
+      }
       // [genDOC host integration] 중첩 표(요약표·산출물의 안쪽 표) 셀에 평문 삽입.
       // path는 [{controlIndex, cellIndex, cellParaIndex}, ...] 형식의 평면 경로(getFormSkeleton의 nested[].path 그대로).
       // cursor를 통하지 않고 엔진 직호출 — 깊은 중첩에 cursor DocumentPosition 한 단계 한계가 있기 때문.
