@@ -2836,6 +2836,25 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
         }
         break;
       }
+      // [genDOC QA 10/28 IBK] 본문 문단마다 컨트롤(그림·도형·글상자·표·필드·각주·메모 등) 수 — 읽기 전용.
+      // 호스트가 빈 문단을 지우기 전에 개체가 붙은 문단을 건너뛰는 데 쓴다. 못 읽은 문단은 null(호스트는 지우지 않는다).
+      case 'getParagraphControlCounts': {
+        await initPromise;
+        const s = Number(params?.sec ?? 0);
+        const paras: number[] = Array.isArray(params?.paras) ? params.paras.map(Number) : [];
+        let total = -1;
+        try { total = Number((wasm as any).getParagraphCount(s)); } catch { total = -1; }
+        const counts = paras.map((p) => {
+          if (!(total >= 0) || !Number.isInteger(p) || p < 0 || p >= total) return null;
+          try {
+            const raw = (wasm as any).doc?.getControlTextPositions(s, p);
+            const arr = typeof raw === 'string' ? JSON.parse(raw) : null;
+            return Array.isArray(arr) ? arr.length : null;
+          } catch { return null; }
+        });
+        reply({ counts });
+        break;
+      }
       // [genDOC host integration] 표 셀 안 지정 위치에 평문 삽입(+셀 글자서식 정규화). 끝 위치 반환.
       case 'insertTextInCellAt': {
         await initPromise;
