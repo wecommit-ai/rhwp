@@ -2497,6 +2497,12 @@ export class WasmBridge {
     );
   }
 
+  /** [genDOC patch 0032] 칸 안 중첩 표 삭제 (by_path). parentPathJson = 그 표를 품은 칸 경로, innerControlIdx = 칸 문단 안 표 컨트롤 번호. */
+  deleteCellTableControlByPath(sec: number, parentPara: number, parentPathJson: string, innerControlIdx: number): { ok: boolean } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse((this.doc as any).deleteCellTableControlByPath(sec, parentPara, parentPathJson, innerControlIdx));
+  }
+
   createShapeControl(params: Record<string, unknown>): { ok: boolean; paraIdx: number; controlIdx: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.createShapeControl(JSON.stringify(params)));
@@ -3020,6 +3026,22 @@ export class WasmBridge {
   getCellParaPropertiesAt(sec: number, parentPara: number, controlIdx: number, cellIdx: number, cellParaIdx: number): ParaProperties {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.getCellParaPropertiesAt(sec, parentPara, controlIdx, cellIdx, cellParaIdx));
+  }
+
+  /** getCellParaPropertiesAt 의 cellPath 변형 — 중첩 표 최내곽 칸 문단의 문단 속성 (genDOC 0030). */
+  getCellParaPropertiesAtByPath(sec: number, parentPara: number, pathJson: string): ParaProperties {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse((this.doc as any).getCellParaPropertiesAtByPath(sec, parentPara, pathJson));
+  }
+
+  applyParaFormatInCellByPath(sec: number, parentPara: number, pathJson: string, propsJson: string): string {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return (this.doc as any).applyParaFormatInCellByPath(sec, parentPara, pathJson, propsJson);
+  }
+
+  setCellParaShapeIdByPath(sec: number, parentPara: number, pathJson: string, paraShapeId: number): string {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return (this.doc as any).setCellParaShapeIdByPath(sec, parentPara, pathJson, paraShapeId);
   }
 
   setNumberingRestart(sec: number, para: number, mode: number, startNum: number): string {

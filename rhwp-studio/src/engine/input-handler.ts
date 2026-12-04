@@ -4,6 +4,7 @@ import { isCharFormatError, CharFormatRecoveryError } from '@/core/char-format-e
 import type { DeferredFocusedPagePatch } from '@/core/wasm-bridge';
 import { EventBus } from '@/core/event-bus';
 import { CursorState } from './cursor';
+import { isGuideBoxAtPath, deleteGuideBox } from './guide-box';
 import { CaretRenderer } from './caret-renderer';
 import { resolveGlyphStartRect, isCompositionBoxRepresentable } from './line-start-affinity';
 import { FieldMarkerRenderer } from './field-marker-renderer';
@@ -39,7 +40,7 @@ import type { CommandPalette } from '@/ui/command-palette';
 import type { CellSelectionRenderer } from './cell-selection-renderer';
 import type { TableObjectRenderer } from './table-object-renderer';
 import type { TableResizeRenderer, BorderEdge } from './table-resize-renderer';
-import type { CellBbox, CellPathLike } from '@/core/types';
+import type { CellBbox, CellPathLike, CellPathEntry } from '@/core/types';
 import { showConfirm } from '@/ui/confirm-dialog';
 import * as _mouse from './input-handler-mouse';
 import * as _table from './input-handler-table';
@@ -2582,7 +2583,24 @@ export class InputHandler {
   private getParaFormatTargetsForRange(start: DocumentPosition, end: DocumentPosition): ParaFormatTarget[] {
     if (this.cursor.isInHeaderFooter() || this.cursor.isInFootnote()) return [];
     if (start.isTextBox || end.isTextBox) return [];
-    if ((start.cellPath?.length ?? 0) > 1 || (end.cellPath?.length ?? 0) > 1) return [];
+    const sp = start.cellPath ?? [];
+    const ep = end.cellPath ?? [];
+    if (sp.length > 1 || ep.length > 1) {
+      // [genDOC 0030] 중첩 표: 같은 최내곽 칸 안의 문단만 대상으로 한다(칸이 다르면 기존처럼 안 함).
+      if (sp.length !== ep.length || start.parentParaIndex === undefined || start.parentParaIndex !== end.parentParaIndex
+        || start.sectionIndex !== end.sectionIndex) return [];
+      const head = (p: typeof sp) => JSON.stringify(p.slice(0, -1));
+      const sl = sp[sp.length - 1], el = ep[ep.length - 1];
+      if (head(sp) !== head(ep) || sl.controlIndex !== el.controlIndex || sl.cellIndex !== el.cellIndex) return [];
+      const targets: ParaFormatTarget[] = [];
+      for (let cp = Math.min(sl.cellParaIndex, el.cellParaIndex); cp <= Math.max(sl.cellParaIndex, el.cellParaIndex); cp++) {
+        targets.push({
+          kind: 'cellPath', sec: start.sectionIndex, parentPara: start.parentParaIndex,
+          pathJson: JSON.stringify([...sp.slice(0, -1), { ...sl, cellParaIndex: cp }]),
+        });
+      }
+      return targets;
+    }
 
     const startInCell = start.parentParaIndex !== undefined;
     const endInCell = end.parentParaIndex !== undefined;
@@ -4434,6 +4452,8 @@ export class InputHandler {
 
   /** 문서 로딩 후 저장된 캐럿 위치에 캐럿을 배치한다 */
   activateWithCaretPosition(): void {
+    // [genDOC BAC-2677] 문서를 열면 캐럿이 문서 맨 위로 잡힌다. 사용자가 클릭·키 입력하기 전엔 붙여넣기를 막는 표식.
+    (this as any)._caretUntouched = true;
     try {
       const savedPos = this.wasm.getCaretPosition();
       if (savedPos) {
@@ -6343,9 +6363,11 @@ export class InputHandler {
       const ref = this.cursor.getSelectedTableRef();
       if (!ref) return;
       if (ref.cellPath && ref.cellPath.length > 1) {
+        // [genDOC BAC-2677 / FE-1893] 중첩 표: 「삭제 후 제출」류 안내 상자만 지우고, 나머지는 막고 이유를 알린다.
         this.cursor.moveOutOfSelectedTable();
         this.eventBus.emit('table-object-selection-changed', false);
         this.updateCaret();
+        this.deleteNestedTableOrNotice(ref.sec, ref.ppi, ref.cellPath);
         return;
       }
       this.cursor.moveOutOfSelectedTable();
@@ -6359,6 +6381,24 @@ export class InputHandler {
     if (this.cursor.hasSelection()) {
       this.deleteSelection();
     }
+  }
+
+  /** [genDOC patch 0032 / FE-1893] 중첩 표 삭제 요청 — 안내 상자(「삭제 후 제출」·「작성 요령」류)만 지운다(Ctrl+Z 가능).
+   *  그 밖의 중첩 표는 flat 인덱스가 바깥 표를 가리키는 문제가 있어 막고 한 줄로 이유를 알린다. path = 중첩 표 안 한 칸의 경로. */
+  deleteNestedTableOrNotice(sec: number, ppi: number, path: CellPathEntry[]): void {
+    if (path.length === 2 && isGuideBoxAtPath(this.wasm as any, sec, ppi, path)) {
+      const parent = path.slice(0, -1);
+      const inner = path[path.length - 1].controlIndex;
+      this.executeOperation({ kind: 'snapshot', operationType: 'deleteTable', operation: (wasm: WasmBridge) => {
+        deleteGuideBox(wasm as any, sec, ppi, parent, inner);
+        return {
+          sectionIndex: sec, paragraphIndex: ppi, parentParaIndex: ppi,
+          controlIndex: parent[0].controlIndex, cellIndex: parent[0].cellIndex, cellParaIndex: parent[0].cellParaIndex, charOffset: 0,
+        } as DocumentPosition;
+      }});
+      return;
+    }
+    window.parent?.postMessage({ type: 'gendoc:rhwp:notice', text: '표 안에 든 표는 지울 수 없어요. 칸 안의 글만 지워 주세요' }, '*');
   }
 
   /** 전체 선택 (커맨드 시스템용) */
@@ -6511,7 +6551,8 @@ export class InputHandler {
   /** 스타일 적용 (커맨드 시스템용) */
   applyStyle(styleId: number): void {
     try {
-      const targets = this.getParaFormatTargetsAtCursor();
+      // [genDOC 0030] 중첩 표 칸(cellPath)에는 스타일 ByPath API 가 없어 예전처럼 대상에서 뺀다.
+      const targets = this.getParaFormatTargetsAtCursor().filter((t) => t.kind !== 'cellPath');
       if (targets.length === 0) return;
       const cursorBefore = this.cursor.getPosition();
       const operation = (wasm: WasmBridge): DocumentPosition => {
@@ -6668,6 +6709,13 @@ export class InputHandler {
     }
     const pos = this.cursor.getPosition();
     if (pos.parentParaIndex !== undefined) {
+      // [genDOC 0030] 중첩 표는 최내곽 칸을 ...ByPath 로 읽는다. flat 인자는 최외곽 칸을 가리켜
+      // 줄 나눔 기준 등이 바깥 문단 값으로 보였다.
+      if ((pos.cellPath?.length ?? 0) > 1) {
+        return this.wasm.getCellParaPropertiesAtByPath(
+          pos.sectionIndex, pos.parentParaIndex, JSON.stringify(pos.cellPath),
+        );
+      }
       return this.wasm.getCellParaPropertiesAt(
         pos.sectionIndex, pos.parentParaIndex, pos.controlIndex!,
         pos.cellIndex!, pos.cellParaIndex!,

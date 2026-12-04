@@ -1,5 +1,7 @@
 import { setHostFontProvider, onHostFontsChanged, hasHostFontProvider, prepareHostFontCatalog, getHostFontState, localFontFaceKey, type LocalFontRecord } from '@/core/local-fonts';
 import { collectHostFontRequests } from '@/core/host-font-requests';
+import { buildInventory } from '@/engine/form-lines';
+import { findGuideBoxes } from '@/engine/guide-box';
 import { WasmBridge } from '@/core/wasm-bridge';
 import { installDocumentTitle } from '@/ui/document-title';
 import type { DocumentInfo, PageInfo } from '@/core/types';
@@ -109,6 +111,7 @@ import type { EmbedRendererRuntimeRequestV1 } from '@/embed/rpc-router';
 import { enrichFontDecisionTrace } from '@/core/font-decision-trace';
 import { DocumentAgentController } from '@/document-agent/controller';
 import { initI18n, t } from '@/i18n/index.ts';
+import { MUTATING_METHODS } from '@/core/mutation-method-registry';
 
 // 언어팩 초기화 — 정적 마크업의 라벨을 결정된 로케일로 갱신한다. 카탈로그에 없는 키는
 // 원문(ko)으로 물러나므로 번역이 없는 상태에서도 화면은 도입 전과 같다.
@@ -131,6 +134,65 @@ const __genDocEmbed = (() => {
 })();
 if (!__genDocEmbed) {
   documentState.installBeforeUnload(window);
+}
+// [genDOC patch 0018 / BAC-2240] 실시간 공동 편집(Yjs).
+// ① 문서를 바꾸는 브리지 호출(바깥 호출만)마다 편집 번호를 올리고, 켜져 있으면 부모(호스트)에 gendoc:rhwp:mutation 을 보낸다.
+//    호스트 RPC 'coeditMutationEvents' {on} 로 켠다(기본 꺼짐). 목록은 mutation-method-registry 단일 출처.
+// ② 호스트가 원격 변경을 넣을 때(coeditCall)는 이벤트·번호를 올리지 않는다.
+let __genDocMutationEvents = false;
+let __genDocMutationSeq = 0;
+let __genDocApplyingRemote = false;
+// ③ 한글 조합(IME) 중에는 원격 변경을 넣지 않고(coeditCall 이 busy 로 거절) 알림도 미룬다. 조합 중 문서를 바꾸면
+//    조합 위치가 어긋나 「ㅎ한」처럼 글자가 깨진다. 조합이 끝나면 알림을 한 번 보낸다.
+let __genDocComposing = false;
+const postGenDocMutation = (method: string, ok: boolean) => {
+  if (!__genDocMutationEvents) return;
+  try {
+    window.parent.postMessage({ type: 'gendoc:rhwp:mutation', method, ok, seq: __genDocMutationSeq }, '*');
+  } catch {
+    /* 호스트 없음 — 무시 */
+  }
+};
+if (__genDocEmbed) {
+  document.addEventListener('compositionstart', () => { __genDocComposing = true; }, true);
+  document.addEventListener('compositionend', () => {
+    // 입력기가 마지막 글자를 넣은 뒤에 알린다.
+    setTimeout(() => { __genDocComposing = false; postGenDocMutation('compositionend', true); }, 0);
+  }, true);
+  let depth = 0;
+  const target = wasm as unknown as Record<string, unknown>;
+  for (const name of MUTATING_METHODS) {
+    const original = target[name];
+    if (typeof original !== 'function') continue;
+    target[name] = function (this: unknown, ...args: unknown[]) {
+      depth += 1;
+      let ok = false;
+      try {
+        const result = (original as (...a: unknown[]) => unknown).apply(wasm, args);
+        ok = true;
+        return result;
+      } finally {
+        depth -= 1;
+        if (depth === 0 && !__genDocApplyingRemote) {
+          __genDocMutationSeq += 1;
+          if (!__genDocComposing) postGenDocMutation(name, ok);
+        }
+      }
+    };
+  }
+  // 문서를 통째로 다시 열면(버전 복원 등) 편집 번호만 올린다 → 열기 전에 읽은 상태로 만든 원격 반영(coeditCall)은 거절된다.
+  // 알림은 보내지 않는다(호스트가 loadFile 응답을 보고 같은 문서인지 판단해 Y 를 맞춘다).
+  for (const name of ['loadDocument', 'loadDocumentWithPassword', 'createNewDocument']) {
+    const original = target[name];
+    if (typeof original !== 'function') continue;
+    target[name] = function (this: unknown, ...args: unknown[]) {
+      try {
+        return (original as (...a: unknown[]) => unknown).apply(wasm, args);
+      } finally {
+        __genDocMutationSeq += 1;
+      }
+    };
+  }
 }
 const autosaveManager = new AutosaveManager({
   exportBytes: () => wasm.exportHwp(),
@@ -2078,6 +2140,120 @@ function isGenDocHostMode(): boolean {
   }
 }
 
+// ── [genDOC patch 0018 / BAC-2208] 여러 칸 한 번에 쓰기 ─────────────────────────
+// 칸 하나를 쓸 때마다 엔진이 구역 전체를 다시 조판하고(rebuild_section + paginate) 화면을 다시 그려,
+// 39쪽 양식(7551)은 칸당 0.15~0.19초가 들었다(1,605칸 ≈ 10분). 여기서는 칸 목록을 엔진 배치
+// (beginBatch~endBatch, 조판 1회) 안에서 쓰고 화면은 한 번만 다시 그린다.
+// 칸 하나의 쓰기 순서는 칸별 경로와 같다: insert = 호스트 insertCellTextNormalized(src/lib/rhwp-cell-insert.ts)
+// + 'insertTextInCellAt' 의 검정·비굵게 정규화, append = appendCellParagraphNormalized + 'appendTextParagraphInCell'.
+// 결과 applied=false 는 아무것도 바꾸기 전에 실패했다는 뜻이다 — 호스트가 그 칸만 칸별 경로로 다시 쓴다.
+type GenDocCellWriteResult = { ok: boolean; applied: boolean; end?: { cellParaIndex: number; charOffset: number }; error?: string };
+
+function genDocCellText(sec: number, pp: number, ci: number, cell: number, cp: number): string {
+  return wasm.getTextInCell(sec, pp, ci, cell, cp, 0, 100000) ?? '';
+}
+
+// 칸별 'insertTextInCellAt' 의 삽입 뒤 정규화와 같다: 그 문단 전체를 검정·비굵게(+fontSize).
+function genDocNormalizeCellPara(sec: number, pp: number, ci: number, cell: number, cp: number, fontSize?: number): void {
+  try {
+    const len = genDocCellText(sec, pp, ci, cell, cp).length;
+    if (len === 0) return;
+    const props: Record<string, unknown> = { textColor: '#000000', bold: false };
+    if (typeof fontSize === 'number' && fontSize > 0) props.fontSize = fontSize;
+    wasm.applyCharFormatInCell(sec, pp, ci, cell, cp, 0, len, JSON.stringify(props));
+  } catch { /* 칸별 경로도 정규화 실패를 삼킨다 */ }
+}
+
+// 호스트 makeUpright 와 같다: 넣은 범위만 기울임을 푼다.
+function genDocUprightCellRange(sec: number, pp: number, ci: number, cell: number, cp: number, from: number, to: number): void {
+  if (to <= from) return;
+  try { wasm.applyCharFormatInCell(sec, pp, ci, cell, cp, from, to, JSON.stringify({ italic: false })); } catch { /* 서식 보정 실패는 채움에 영향 없음 */ }
+}
+
+function genDocWriteCellOp(op: any): GenDocCellWriteResult {
+  const sec = Number(op?.sec ?? 0);
+  const pp = Number(op?.parentPara ?? 0);
+  const ci = Number(op?.ctrlIdx ?? 0);
+  const cell = Number(op?.cellIdx ?? 0);
+  const text = String(op?.text ?? '');
+  const fontSize = typeof op?.fontSize === 'number' && op.fontSize > 0 ? op.fontSize : undefined;
+  const chars = Array.from(text);
+  let applied = false;
+  try {
+    if (op?.kind === 'insert') {
+      if (/[\r\n]/.test(text)) return { ok: false, applied, error: 'multiline' };
+      const cp = Number(op?.cellParaIdx ?? 0);
+      const startOffset = Number(op?.charOffset ?? 0);
+      const replace = Boolean(op?.replace);
+      // 칸별 경로의 위치 검증(getCursorRectInCell)은 조판이 필요해 배치 안에서는 범위 검사로 대신한다.
+      const cpc = wasm.getCellParagraphCount(sec, pp, ci, cell);
+      if (!(cp >= 0 && cp < cpc)) return { ok: false, applied, error: 'cellPara' };
+      const cur = genDocCellText(sec, pp, ci, cell, cp);
+      if (!(startOffset >= 0 && startOffset <= Array.from(cur).length)) return { ok: false, applied, error: 'offset' };
+      applied = true;
+      let off = startOffset;
+      if (replace) {
+        try { if (cur.length > 0) wasm.deleteTextInCell(sec, pp, ci, cell, cp, 0, cur.length); } catch { /* 칸별 경로와 같이 삽입은 진행 */ }
+        off = 0;
+      }
+      const from = off;
+      if (fontSize && chars.length > 1) {
+        wasm.insertTextInCell(sec, pp, ci, cell, cp, off, chars[0]);
+        genDocNormalizeCellPara(sec, pp, ci, cell, cp, fontSize);
+        off += 1;
+        const rest = chars.slice(1).join('');
+        wasm.insertTextInCell(sec, pp, ci, cell, cp, off, rest);
+        genDocNormalizeCellPara(sec, pp, ci, cell, cp);
+        off += chars.length - 1;
+      } else {
+        // 이어 붙이는 한 글자는 앞 글자 크기를 물려받는다(호스트 insertCellTextNormalized 와 같음).
+        const inherit = chars.length === 1 && startOffset > 0 && !replace;
+        if (text) wasm.insertTextInCell(sec, pp, ci, cell, cp, off, text);
+        genDocNormalizeCellPara(sec, pp, ci, cell, cp, inherit ? undefined : fontSize);
+        off += chars.length;
+      }
+      if (chars.length > 0) genDocUprightCellRange(sec, pp, ci, cell, cp, from, off);
+      return { ok: true, applied, end: { cellParaIndex: cp, charOffset: off } };
+    }
+    if (op?.kind === 'append') {
+      if (/[\r\n]/.test(text)) return { ok: false, applied, error: 'multiline' };
+      const split = Boolean(fontSize) && chars.length > 1;
+      const first = split ? chars[0] : text;
+      const parsed = JSON.parse(wasm.appendTextParagraphInCell(sec, pp, ci, cell, first)) as { cellParaIndex?: number };
+      const cp = Number(parsed?.cellParaIndex ?? -1);
+      if (cp < 0) return { ok: false, applied, error: 'append' };
+      applied = true;
+      // 칸별 'appendTextParagraphInCell' 과 같다: 새 문단만 검정·비굵게(+fontSize), 가운데·오른쪽 정렬은 양쪽으로.
+      if (first.length > 0) {
+        try {
+          const props: Record<string, unknown> = { textColor: '#000000', bold: false };
+          if (fontSize) props.fontSize = fontSize;
+          wasm.applyCharFormatInCell(sec, pp, ci, cell, cp, 0, first.length, JSON.stringify(props));
+        } catch { /* 서식 정규화 실패는 삽입 결과에 영향 없음 */ }
+        try {
+          const align = (wasm.getCellParaPropertiesAt(sec, pp, ci, cell, cp) as { alignment?: string })?.alignment;
+          if (align === 'center' || align === 'right') {
+            wasm.applyParaFormatInCell(sec, pp, ci, cell, cp, JSON.stringify({ alignment: 'justify' }));
+          }
+        } catch { /* 정렬 정규화 실패는 삽입 결과에 영향 없음 */ }
+      }
+      let end = text.length;
+      if (split) {
+        const off = chars[0].length;
+        const rest = chars.slice(1).join('');
+        wasm.insertTextInCell(sec, pp, ci, cell, cp, off, rest);
+        genDocNormalizeCellPara(sec, pp, ci, cell, cp);
+        end = off + Array.from(rest).length;
+      }
+      if (chars.length > 0) genDocUprightCellRange(sec, pp, ci, cell, cp, 0, end);
+      return { ok: true, applied, end: { cellParaIndex: cp, charOffset: end } };
+    }
+    return { ok: false, applied, error: 'kind' };
+  } catch (e: any) {
+    return { ok: false, applied, error: e?.message || String(e) };
+  }
+}
+
 function genDocRpc(method: string, params: any): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -2088,6 +2264,82 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
     };
     (async () => {
     switch (method) {
+      // [genDOC patch 0018 / BAC-2240] 뮤테이션 이벤트 켜기/끄기.
+      case 'coeditMutationEvents':
+        __genDocMutationEvents = Boolean(params?.on);
+        reply({ on: __genDocMutationEvents, seq: __genDocMutationSeq });
+        break;
+      // [genDOC patch 0018 / BAC-2240] 본문 모델: 구역별 문단 글자 + 글자 모양 run(의미 속성) + 문단 정렬/줄 간격 + 편집 번호.
+      // charShapeId 는 사람마다 새로 만들어지는 순서가 달라 공유 키로 못 쓴다 → 의미 속성으로 보낸다.
+      // 같은 규칙의 Node 구현: genDOC src/lib/realtime/rhwpEnginePortNode.ts (테스트용). 둘을 같이 고친다.
+      case 'coeditModel': {
+        await initPromise;
+        const propsById = new Map<number, Record<string, unknown>>();
+        const sections = [];
+        for (let sec = 0; sec < wasm.getSectionCount(); sec += 1) {
+          const paras = [];
+          for (let para = 0; para < wasm.getParagraphCount(sec); para += 1) {
+            const len = wasm.getParagraphLength(sec, para);
+            const text = len > 0 ? wasm.getTextRange(sec, para, 0, len) : '';
+            const runs = (len > 0 ? wasm.getCharShapeRuns(sec, para, 0, len) : []).map((r) => {
+              let props = propsById.get(r.charShapeId);
+              if (!props) {
+                const p = wasm.getCharPropertiesAt(sec, para, r.startOffset);
+                props = { b: p.bold, i: p.italic, u: p.underline, s: p.strikethrough, sz: p.fontSize, c: p.textColor, f: p.fontFamily };
+                propsById.set(r.charShapeId, props);
+              }
+              return { start: r.startOffset, end: r.endOffset, props };
+            });
+            const pp = wasm.getParaPropertiesAt(sec, para) as unknown as Record<string, unknown>;
+            // 줄 간격은 비율(Percent)일 때만 — 고정 값은 읽기 단위와 쓰기 단위가 달라 왕복이 안 된다.
+            const pinfo = pp.lineSpacingType === 'Percent'
+              ? { pa: pp.alignment, pl: Math.round(Number(pp.lineSpacing)), pt: 'Percent' }
+              : { pa: pp.alignment };
+            paras.push({ text, runs, para: pinfo });
+          }
+          sections.push({ paras });
+        }
+        reply({ sections, seq: __genDocMutationSeq, composing: __genDocComposing });
+        break;
+      }
+      // [genDOC patch 0018 / BAC-2240] 원격 변경 넣기. expectSeq 가 지금 편집 번호와 다르면(그 사이 사용자가 입력) 거절.
+      // 허용 호출만 실행하고, 글꼴 이름은 글꼴 id 로 바꾼다. 이벤트·번호는 올리지 않는다.
+      case 'coeditCall': {
+        await initPromise;
+        if (__genDocComposing || Number(params?.expectSeq) !== __genDocMutationSeq) {
+          reply({ ok: false, stale: true, busy: __genDocComposing, seq: __genDocMutationSeq });
+          break;
+        }
+        const allowed = new Set(['deleteRange', 'insertText', 'splitParagraph', 'applyCharFormat', 'applyParaFormat']);
+        const calls = (Array.isArray(params?.calls) ? params.calls : []) as Array<{ m: string; a: unknown[] }>;
+        let ok = true;
+        __genDocApplyingRemote = true;
+        try {
+          for (const call of calls) {
+            if (!allowed.has(call.m) || !Array.isArray(call.a)) { ok = false; continue; }
+            let args = call.a;
+            if (call.m === 'applyCharFormat') {
+              const props = JSON.parse(String(args[4] ?? '{}'));
+              if (typeof props.fontFamily === 'string') {
+                props.fontId = wasm.findOrCreateFontId(props.fontFamily);
+                delete props.fontFamily;
+              }
+              args = [...args.slice(0, 4), JSON.stringify(props)];
+            }
+            try {
+              (wasm as unknown as Record<string, (...a: unknown[]) => unknown>)[call.m](...args);
+            } catch (e) {
+              ok = false;
+              console.warn('[genDOC coeditCall]', call.m, e);
+            }
+          }
+        } finally {
+          __genDocApplyingRemote = false;
+        }
+        eventBus.emit('document-changed');
+        reply({ ok, seq: __genDocMutationSeq });
+        break;
+      }
       // [genDOC host integration] 빈 새 문서 생성 (호스트의 "새 문서" 진입점).
       case 'newDocument':
         await initPromise;
@@ -2534,12 +2786,15 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
                       }
                     }
                   }
-                  cells.push({ cellIdx: ci, row, col, rowSpan, colSpan, paraCount: cpc, text: text.trim(), hasObject, color, italic, nested: nested.length ? nested : undefined });
+                  // [genDOC patch 0020 / BAC-2287] rawText: trim 전 글자. coedit 이 엔진 위치(글자 오프셋)를 계산할 때만 쓴다 —
+                  // text 는 trim 돼 앞 공백이 있는 칸에서 위치가 한 칸 밀렸다. autoDraft 등은 기존 text 를 그대로 쓴다.
+                  cells.push({ cellIdx: ci, row, col, rowSpan, colSpan, paraCount: cpc, text: text.trim(), rawText: text, hasObject, color, italic, nested: nested.length ? nested : undefined });
                 }
                 regions.push({ kind: 'table', sec: s, para: p, ctrlIdx: c, rows: dims.rowCount, cols: dims.colCount, cells });
               }
               // 본문 문단 텍스트(맥락·앵커용).
-              const text = (wasm.getTextRange(s, p, 0, 400) ?? '').trim();
+              const rawText = wasm.getTextRange(s, p, 0, 400) ?? ''; // [genDOC patch 0020] trim 전(coedit 위치용)
+              const text = rawText.trim();
               // [genDOC patch 0043 / BAC-865] 본문 문단도 첫 글자 서식을 노출한다. 양식의 placeholder 는
               // 전부 파란색(#0000ff)+기울임이고 실제 라벨·안내문은 검정이라, 이게 "여기 채우세요"의
               // 원본 표식이다. 서술 항목(문제인식·실현가능성·성장전략·팀구성)은 표가 아니라 본문
@@ -2550,7 +2805,7 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
                 bColor = (bprops.textColor ?? '').toLowerCase();
                 bItalic = bprops.italic === true;
               } catch { /* 서식 못 읽으면 빈 값 */ }
-              regions.push({ kind: 'body', sec: s, para: p, text, color: bColor, italic: bItalic });
+              regions.push({ kind: 'body', sec: s, para: p, text, rawText, color: bColor, italic: bItalic });
             }
           }
           reply({ regions });
@@ -2581,6 +2836,52 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
         } catch (e: any) {
           reply(undefined, e?.message || String(e));
         }
+        break;
+      }
+      // [genDOC QA 10/28 IBK] 본문 문단마다 컨트롤(그림·도형·글상자·표·필드·각주·메모 등) 수 — 읽기 전용.
+      // 호스트가 빈 문단을 지우기 전에 개체가 붙은 문단을 건너뛰는 데 쓴다. 못 읽은 문단은 null(호스트는 지우지 않는다).
+      // [genDOC QA 10/28 IBK] 쪽 한도 맞추기 — 자동 초안이 넣은 도식 그림만 지운다. 그림 description 의 [dgm:<id>] 마커로
+      // 찾으므로 양식에 원래 있던 그림·개체는 건드리지 않는다. 본문 문단의 그림 컨트롤만 본다(표 칸 안 그림 제외).
+      case 'deleteDiagramPictures': {
+        await initPromise;
+        const s = Number(params?.sec ?? 0);
+        const ids: string[] = Array.isArray(params?.ids) ? params.ids.map(String).filter(Boolean) : [];
+        const deleted: Array<{ id: string; para: number }> = [];
+        try {
+          const total = Number((wasm as any).getParagraphCount(s));
+          for (let p = total - 1; p >= 0 && ids.length; p--) {
+            let n = 0;
+            try { n = JSON.parse((wasm as any).doc?.getControlTextPositions(s, p) ?? '[]').length; } catch { n = 0; }
+            for (let ci = n - 1; ci >= 0; ci--) {
+              let desc = '';
+              try { desc = String(((wasm as any).getPictureProperties(s, p, ci) as any)?.description ?? ''); } catch { continue; }
+              const id = ids.find((x) => desc.includes(`[dgm:${x}]`));
+              if (!id) continue;
+              const r = (wasm as any).deletePictureControl(s, p, ci);
+              if (r?.ok) deleted.push({ id, para: p });
+            }
+          }
+          reply({ deleted });
+        } catch (e: any) {
+          reply({ deleted, error: e?.message || String(e) });
+        }
+        break;
+      }
+      case 'getParagraphControlCounts': {
+        await initPromise;
+        const s = Number(params?.sec ?? 0);
+        const paras: number[] = Array.isArray(params?.paras) ? params.paras.map(Number) : [];
+        let total = -1;
+        try { total = Number((wasm as any).getParagraphCount(s)); } catch { total = -1; }
+        const counts = paras.map((p) => {
+          if (!(total >= 0) || !Number.isInteger(p) || p < 0 || p >= total) return null;
+          try {
+            const raw = (wasm as any).doc?.getControlTextPositions(s, p);
+            const arr = typeof raw === 'string' ? JSON.parse(raw) : null;
+            return Array.isArray(arr) ? arr.length : null;
+          } catch { return null; }
+        });
+        reply({ counts });
         break;
       }
       // [genDOC host integration] 표 셀 안 지정 위치에 평문 삽입(+셀 글자서식 정규화). 끝 위치 반환.
@@ -2625,12 +2926,50 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
               if (typeof params?.fontSize === 'number' && params.fontSize > 0) props.fontSize = params.fontSize;
               wasm.applyCharFormatInCell(sec, parentPara, ctrlIdx, cellIdx, newIdx, 0, text.length, JSON.stringify(props));
             } catch { /* 서식 정규화 실패는 삽입 결과에 영향 없음 */ }
+            // [genDOC QA 10/22] 새 문단은 셀 첫 문단의 문단 모양을 물려받는다(patch 0001). 첫 문단이 가운데 정렬된
+            // 안내 상자 줄이면(모두의창업 1R Q1~Q4 답 칸) 답 문장이 가운데로 정렬됐다. 가운데·오른쪽이면 양쪽 정렬로 둔다.
+            try {
+              const align = (wasm.getCellParaPropertiesAt(sec, parentPara, ctrlIdx, cellIdx, newIdx) as { alignment?: string })?.alignment;
+              if (align === 'center' || align === 'right') {
+                wasm.applyParaFormatInCell(sec, parentPara, ctrlIdx, cellIdx, newIdx, JSON.stringify({ alignment: 'justify' }));
+              }
+            } catch { /* 정렬 정규화 실패는 삽입 결과에 영향 없음 */ }
           }
           eventBus.emit('document-changed');
           reply({ ok: newIdx >= 0, cellParaIndex: newIdx });
         } catch (e: any) {
           reply(undefined, e?.message || String(e));
         }
+        break;
+      }
+      // [genDOC patch 0018 / BAC-2208] 여러 칸 한 번에 쓰기 — 엔진 배치 1회 + 다시 그리기 1회. 위 genDocWriteCellOp 참조.
+      case 'writeCellsBatch': {
+        await initPromise;
+        const ops: any[] = Array.isArray(params?.ops) ? params.ops : [];
+        const results: GenDocCellWriteResult[] = [];
+        let batchError: string | undefined;
+        try {
+          wasm.runInBatch(() => {
+            for (const op of ops) results.push(genDocWriteCellOp(op));
+          });
+        } catch (e: any) {
+          // 칸 쓰기는 genDocWriteCellOp 이 각자 잡으므로 여기 오는 건 endBatch(조판) 실패다 — 쓰기는 이미 들어갔다.
+          batchError = e?.message || String(e);
+        }
+        if (results.some((r) => r.applied)) {
+          eventBus.emit('document-changed');
+          // 칸별 경로처럼 마지막으로 쓴 칸으로 캐럿을 옮겨 화면이 쓰는 자리를 따라가게 한다.
+          for (let i = ops.length - 1; i >= 0; i--) {
+            const r = results[i];
+            if (!r?.ok || !r.end) continue;
+            const o = ops[i];
+            try {
+              inputHandler?.scrollToCell(Number(o.sec ?? 0), Number(o.parentPara ?? 0), Number(o.ctrlIdx ?? 0), Number(o.cellIdx ?? 0), r.end.cellParaIndex, r.end.charOffset);
+            } catch { /* 스크롤 실패는 쓰기 결과에 영향 없음 */ }
+            break;
+          }
+        }
+        reply({ results, ...(batchError ? { batchError } : {}) });
         break;
       }
       // [genDOC patch 0017 / FE-1652] 셀 안 문단 지우기 — fromPara 부터 count 개. 문단 경계를 지우는 RPC 가
@@ -2666,6 +3005,27 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
           }
           if (removed > 0) eventBus.emit('document-changed');
           reply({ ok: true, removed });
+        } catch (e: any) {
+          reply(undefined, e?.message || String(e));
+        }
+        break;
+      }
+      // [genDOC patch 0024 / FE-1737 후속] 중첩 표 통째 삭제 — path 는 getFormSkeleton nested[].path 그대로(중첩 칸 경로).
+      // 마지막 원소의 controlIndex 가 그 칸이 든 표의 (칸 문단 안) 컨트롤 번호, 앞 원소들이 그 표를 품은 칸의 경로다.
+      // 엔진에 이미 있는 deleteCellTableControlByPath 를 호스트 RPC 로 연다. 「제출 시 삭제」 안내 상자(작성 요령·세부 가이드) 틀이
+      // 글만 비우면 쪽을 먹고 남았다. 호출자(autoDraft)가 안내 상자인지 판정한다.
+      case 'deleteNestedTable': {
+        await initPromise;
+        try {
+          const s = Number(params?.sec ?? 0);
+          const parentPara = Number(params?.parentPara ?? 0);
+          const path: Array<{ controlIndex: number; cellIndex: number; cellParaIndex: number }> = Array.isArray(params?.path) ? params.path : [];
+          if (path.length < 2) { reply(undefined, 'path 는 중첩 칸 경로(2단 이상)여야 합니다'); break; }
+          const parent = path.slice(0, -1);
+          const inner = Number(path[path.length - 1].controlIndex);
+          const r = JSON.parse(String((wasm as any).doc.deleteCellTableControlByPath(s, parentPara, JSON.stringify(parent), inner)));
+          if (r?.ok) eventBus.emit('document-changed');
+          reply({ ok: r?.ok === true });
         } catch (e: any) {
           reply(undefined, e?.message || String(e));
         }
@@ -2748,6 +3108,53 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
           reply(undefined, e?.message || String(e));
         }
         break;
+      // [genDOC patch 0032 / FE-1893] 작성 요령 상자 일괄 지우기 — 플래그(?guideBoxBulk=1)가 꺼져 있으면 {ok:false,reason:'disabled'}.
+      // 확인 대화상자는 명령이 띄운다(params.skipConfirm 으로 생략 가능 — 호스트가 자체 확인창을 쓸 때).
+      // [genDOC patch 0034 / FE-1895] 양식 줄 목록 읽기(글·글자색·위치). 읽기 전용이라 플래그와 무관.
+      case 'getFormLines': {
+        await initPromise;
+        try { reply({ lines: buildInventory(wasm as never) }); } catch (e: any) { reply(undefined, e?.message || String(e)); }
+        break;
+      }
+      // [patch 0035] 안내 상자(칸 안 표) 목록 읽기 — 읽기 전용.
+      case 'getGuideBoxes': {
+        await initPromise;
+        try { reply({ boxes: findGuideBoxes(wasm as never) }); } catch (e: any) { reply(undefined, e?.message || String(e)); }
+        break;
+      }
+      // 지울 줄 목록을 받아 한 번의 snapshot 으로 지운다. 플래그(?formCleanup=1)가 꺼져 있으면 {ok:false,reason:'disabled'}.
+      case 'deleteFormLines': {
+        await initPromise;
+        const res = await new Promise<{ ok: boolean; count?: number; reason?: string }>((resolve) => {
+          const r = dispatcher.dispatchWithResult('gendoc:form-lines-delete', {
+            lines: params?.lines,
+            boxes: params?.boxes,
+            onDone: (n: number) => resolve({ ok: true, count: n }),
+          });
+          if (!r.ok) resolve({ ok: false, reason: r.reason });
+        });
+        reply(res);
+        break;
+      }
+      case 'deleteGuideBoxes': {
+        await initPromise;
+        const res = await new Promise<{ ok: boolean; count?: number; reason?: string }>((resolve) => {
+          const r = dispatcher.dispatchWithResult('gendoc:guide-boxes-delete', {
+            skipConfirm: params?.skipConfirm === true,
+            onDone: (n: number) => resolve({ ok: true, count: n }),
+          });
+          if (!r.ok) resolve({ ok: false, reason: r.reason });
+        });
+        reply(res);
+        break;
+      }
+      // [genDOC patch 0033 / FE-1893] 호스트 목차 이동 뒤 키보드 포커스를 편집기(숨은 textarea)로 옮긴다.
+      // 안 옮기면 포커스가 목차 버튼에 남아 바로 입력한 글이 문서에 안 들어간다.
+      case 'focusEditor': {
+        await initPromise;
+        try { window.focus(); inputHandler?.focus(); reply({ ok: Boolean(inputHandler) }); } catch (e: any) { reply(undefined, e?.message || String(e)); }
+        break;
+      }
       case 'reflowDocument': {
         // BAC-371(genDOC) — 호스트(autoDraft)가 대량 삽입 후 호출. 문서 전체를 강제 재배치(모든
         // 문단 lineseg 재계산 + vpos 0부터 재정렬 + recompose + paginate)해서 페이지 과다분할을 한 번에

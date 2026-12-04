@@ -5880,8 +5880,13 @@ impl LayoutEngine {
         page_number: u32,
     ) {
         if let Some(mp) = active_master_page {
-            // 영역 0×0 바탕쪽은 MEMO 컨트롤 오분류 방어용 가드 — 렌더링 skip
-            if mp.text_width == 0 && mp.text_height == 0 {
+            // 영역 0×0 바탕쪽은 MEMO 컨트롤 오분류 방어용 가드 — 렌더링 skip.
+            // [gendoc 0025] 도형·그림·표가 든 바탕쪽은 한컴이 글 영역을 0×0 으로 저장하므로
+            // 실제 바탕쪽이다(15번 IR자료양식). 파서(`parse_master_pages_from_raw`)와 같은 기준.
+            if mp.text_width == 0
+                && mp.text_height == 0
+                && !mp.paragraphs.iter().any(|p| !p.controls.is_empty())
+            {
                 return;
             }
             if !mp.paragraphs.is_empty() {
@@ -5954,9 +5959,13 @@ impl LayoutEngine {
                                     // 만 본문 영역으로 교정한다. `Paper`/`Page` 기준은
                                     // compute_object_position 에서 paper_area/body_area 를
                                     // 직접 쓰므로 이 값에 영향받지 않는다.
+                                    // [gendoc 0027] 세로 `Para` 기준은 바탕쪽 문단의 시작점 = 본문
+                                    // 영역 위(머리말 아래)다. 용지 위(0)로 잡으면 15번 IR자료양식의
+                                    // 회색 머리말 상자(vertRelTo=PARA)가 한컴독스보다 본문 위 여백
+                                    // 만큼 위로 올라가 제목 뒤에 깔린다.
                                     let master_col_area = LayoutRect {
                                         x: body_area.x,
-                                        y: paper_area.y,
+                                        y: body_area.y,
                                         width: body_area.width,
                                         height: paper_area.height,
                                     };
@@ -5971,7 +5980,7 @@ impl LayoutEngine {
                                         &master_col_area,
                                         body_area,
                                         &paper_area,
-                                        paper_area.y,
+                                        body_area.y,
                                         Alignment::Left,
                                         bin_data_content,
                                         &std::collections::HashMap::new(),

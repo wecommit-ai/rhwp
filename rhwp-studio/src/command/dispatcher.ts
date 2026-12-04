@@ -27,6 +27,24 @@ function isBlockedInFormMode(commandId: string, ctx: EditorContext): boolean {
   return FORM_MODE_BLOCKED_PREFIXES.some(prefix => commandId.startsWith(prefix));
 }
 
+// [genDOC patch 0032 / FE-1893] 중첩 표(칸 안의 표) 안에서 표 명령(줄·칸 추가·지우기, 셀 합치기·나누기, 크기·속성 …)을 부르면
+// 명령이 쓰는 flat 인덱스(parentParaIndex/controlIndex/cellIndex)가 안쪽 표가 아니라 바깥 표를 가리킨다 — 바깥 표의 줄·칸이
+// 지워져 쓴 글이 사라진다(스테이징 실측: 「작성 요령」 상자에서 줄 지우기 → Q1 본문 칸 전체 삭제). 엔진에 중첩 표용 줄·칸 API 가
+// 없어 안쪽 표를 대상으로 바꿀 수 없으므로 막고 한 줄로 알린다. 표 삭제(table:delete)는 안내 상자만 허용하는 자체 경로가 있고,
+// 표 만들기(table:create)는 커서 문단에 넣는 명령이라 대상이 아니다.
+const NESTED_TABLE_EXEMPT_IDS = new Set(['table:create', 'table:delete']);
+function isInNestedTable(services: CommandServices): boolean {
+  try {
+    const ih = services.getInputHandler();
+    if (!ih) return false;
+    return (ih.getCursorPosition()?.cellPath?.length ?? 0) > 1
+      || (ih.getSelectedTableRef()?.cellPath?.length ?? 0) > 1
+      || (ih.getCellTableContext?.()?.cellPath?.length ?? 0) > 1;
+  } catch {
+    return false;
+  }
+}
+
 /** 통합 커맨드 디스패처: 메뉴/툴바/키보드 모든 입력의 단일 실행 경로 */
 export class CommandDispatcher {
   constructor(
@@ -62,6 +80,11 @@ export class CommandDispatcher {
     }
     if (def.canExecute && !def.canExecute(ctx)) {
       // canExecute 실패 — 비활성 상태
+      return { ok: false, reason: 'disabled' };
+    }
+
+    if (commandId.startsWith('table:') && !NESTED_TABLE_EXEMPT_IDS.has(commandId) && isInNestedTable(this.services)) {
+      try { window.parent?.postMessage({ type: 'gendoc:rhwp:notice', text: '표 안에 든 표는 줄·칸을 바꿀 수 없어요' }, '*'); } catch { /* host 없음 */ }
       return { ok: false, reason: 'disabled' };
     }
 

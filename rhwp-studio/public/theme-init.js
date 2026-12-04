@@ -6,22 +6,24 @@
 // 실행되어 FOUC 방지 효과를 잃으므로 동기 로드를 유지한다.
 (() => {
   const root = document.documentElement;
-  const isThemeMode = (value) => value === 'system' || value === 'light' || value === 'dark';
-  let mode = 'system';
+  // genDOC: 다크 모드 없음 — 항상 light. 저장된 dark/system 도 light 로 덮어 번들 런타임(user-settings)이
+  // 같은 값을 읽게 한다. 메뉴에서 다시 고르더라도 다음 로드 때 light 로 돌아온다.
+  const mode = 'light';
   let skin = 'default';
   try {
     const settings = JSON.parse(localStorage.getItem('rhwp-settings') || '{}');
-    const storedMode = settings && settings.theme && settings.theme.mode;
-    if (isThemeMode(storedMode)) mode = storedMode;
-    var storedSkin = settings && settings.theme && settings.theme.skin;
-    // 스킨 목록은 core/user-settings.ts 의 THEME_SKINS 와 함께 갱신한다.
-    if (storedSkin === 'flat' || storedSkin === 'oldschool') skin = storedSkin;
+    if (settings && typeof settings === 'object') {
+      settings.theme = Object.assign({}, settings.theme, { mode });
+      localStorage.setItem('rhwp-settings', JSON.stringify(settings));
+      var storedSkin = settings.theme.skin;
+      // 스킨 목록은 core/user-settings.ts 의 THEME_SKINS 와 함께 갱신한다.
+      if (storedSkin === 'flat' || storedSkin === 'oldschool') skin = storedSkin;
+    }
   } catch {
-    mode = 'system';
+    /* 저장소 접근 불가(시크릿 모드 등): 기본 light 로 진행 */
   }
   if (skin !== 'default') root.dataset.themeSkin = skin;
-  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const effective = mode === 'dark' || (mode === 'system' && prefersDark) ? 'dark' : 'light';
+  const effective = 'light';
   const scheme = `only ${effective}`;
   root.dataset.themeMode = mode;
   root.dataset.themeEffective = effective;

@@ -898,6 +898,10 @@ export const tableCommands: CommandDef[] = [
       if (!ih) return;
       const ref = ih.getSelectedTableRef();
       if (ref) {
+        if ((ref.cellPath?.length ?? 0) > 1) {
+          ih.deleteNestedTableOrNotice(ref.sec, ref.ppi, ref.cellPath!); // [FE-1893] 안내 상자만 지운다
+          return;
+        }
         safeTableOp(() => ih.executeOperation({
           kind: 'snapshot',
           operationType: 'deleteTable',
@@ -910,6 +914,11 @@ export const tableCommands: CommandDef[] = [
       }
       const pos = ih.getCursorPosition();
       if (pos.parentParaIndex === undefined || pos.controlIndex === undefined) return;
+      // [genDOC BAC-2677] 중첩 표 칸 안: flat 인덱스가 바깥 표를 가리켜 바깥 표가 통째로 지워진다 — 막고 알린다.
+      if ((pos.cellPath?.length ?? 0) > 1) {
+        ih.deleteNestedTableOrNotice(pos.sectionIndex, pos.parentParaIndex, pos.cellPath!); // [FE-1893] 안내 상자만 지운다
+        return;
+      }
       safeTableOp(() => ih.executeOperation({
         kind: 'snapshot',
         operationType: 'deleteTable',
