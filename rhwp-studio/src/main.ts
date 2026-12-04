@@ -1,5 +1,6 @@
 import { setHostFontProvider, onHostFontsChanged, hasHostFontProvider, prepareHostFontCatalog, getHostFontState, localFontFaceKey, type LocalFontRecord } from '@/core/local-fonts';
 import { collectHostFontRequests } from '@/core/host-font-requests';
+import { buildInventory } from '@/engine/form-lines';
 import { WasmBridge } from '@/core/wasm-bridge';
 import { installDocumentTitle } from '@/ui/document-title';
 import type { DocumentInfo, PageInfo } from '@/core/types';
@@ -3100,6 +3101,25 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
         break;
       // [genDOC patch 0032 / FE-1893] 작성 요령 상자 일괄 지우기 — 플래그(?guideBoxBulk=1)가 꺼져 있으면 {ok:false,reason:'disabled'}.
       // 확인 대화상자는 명령이 띄운다(params.skipConfirm 으로 생략 가능 — 호스트가 자체 확인창을 쓸 때).
+      // [genDOC patch 0034 / FE-1895] 양식 줄 목록 읽기(글·글자색·위치). 읽기 전용이라 플래그와 무관.
+      case 'getFormLines': {
+        await initPromise;
+        try { reply({ lines: buildInventory(wasm as never) }); } catch (e: any) { reply(undefined, e?.message || String(e)); }
+        break;
+      }
+      // 지울 줄 목록을 받아 한 번의 snapshot 으로 지운다. 플래그(?formCleanup=1)가 꺼져 있으면 {ok:false,reason:'disabled'}.
+      case 'deleteFormLines': {
+        await initPromise;
+        const res = await new Promise<{ ok: boolean; count?: number; reason?: string }>((resolve) => {
+          const r = dispatcher.dispatchWithResult('gendoc:form-lines-delete', {
+            lines: params?.lines,
+            onDone: (n: number) => resolve({ ok: true, count: n }),
+          });
+          if (!r.ok) resolve({ ok: false, reason: r.reason });
+        });
+        reply(res);
+        break;
+      }
       case 'deleteGuideBoxes': {
         await initPromise;
         const res = await new Promise<{ ok: boolean; count?: number; reason?: string }>((resolve) => {
