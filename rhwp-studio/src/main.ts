@@ -2078,6 +2078,120 @@ function isGenDocHostMode(): boolean {
   }
 }
 
+// ── [genDOC patch 0018 / BAC-2208] 여러 칸 한 번에 쓰기 ─────────────────────────
+// 칸 하나를 쓸 때마다 엔진이 구역 전체를 다시 조판하고(rebuild_section + paginate) 화면을 다시 그려,
+// 39쪽 양식(7551)은 칸당 0.15~0.19초가 들었다(1,605칸 ≈ 10분). 여기서는 칸 목록을 엔진 배치
+// (beginBatch~endBatch, 조판 1회) 안에서 쓰고 화면은 한 번만 다시 그린다.
+// 칸 하나의 쓰기 순서는 칸별 경로와 같다: insert = 호스트 insertCellTextNormalized(src/lib/rhwp-cell-insert.ts)
+// + 'insertTextInCellAt' 의 검정·비굵게 정규화, append = appendCellParagraphNormalized + 'appendTextParagraphInCell'.
+// 결과 applied=false 는 아무것도 바꾸기 전에 실패했다는 뜻이다 — 호스트가 그 칸만 칸별 경로로 다시 쓴다.
+type GenDocCellWriteResult = { ok: boolean; applied: boolean; end?: { cellParaIndex: number; charOffset: number }; error?: string };
+
+function genDocCellText(sec: number, pp: number, ci: number, cell: number, cp: number): string {
+  return wasm.getTextInCell(sec, pp, ci, cell, cp, 0, 100000) ?? '';
+}
+
+// 칸별 'insertTextInCellAt' 의 삽입 뒤 정규화와 같다: 그 문단 전체를 검정·비굵게(+fontSize).
+function genDocNormalizeCellPara(sec: number, pp: number, ci: number, cell: number, cp: number, fontSize?: number): void {
+  try {
+    const len = genDocCellText(sec, pp, ci, cell, cp).length;
+    if (len === 0) return;
+    const props: Record<string, unknown> = { textColor: '#000000', bold: false };
+    if (typeof fontSize === 'number' && fontSize > 0) props.fontSize = fontSize;
+    wasm.applyCharFormatInCell(sec, pp, ci, cell, cp, 0, len, JSON.stringify(props));
+  } catch { /* 칸별 경로도 정규화 실패를 삼킨다 */ }
+}
+
+// 호스트 makeUpright 와 같다: 넣은 범위만 기울임을 푼다.
+function genDocUprightCellRange(sec: number, pp: number, ci: number, cell: number, cp: number, from: number, to: number): void {
+  if (to <= from) return;
+  try { wasm.applyCharFormatInCell(sec, pp, ci, cell, cp, from, to, JSON.stringify({ italic: false })); } catch { /* 서식 보정 실패는 채움에 영향 없음 */ }
+}
+
+function genDocWriteCellOp(op: any): GenDocCellWriteResult {
+  const sec = Number(op?.sec ?? 0);
+  const pp = Number(op?.parentPara ?? 0);
+  const ci = Number(op?.ctrlIdx ?? 0);
+  const cell = Number(op?.cellIdx ?? 0);
+  const text = String(op?.text ?? '');
+  const fontSize = typeof op?.fontSize === 'number' && op.fontSize > 0 ? op.fontSize : undefined;
+  const chars = Array.from(text);
+  let applied = false;
+  try {
+    if (op?.kind === 'insert') {
+      if (/[\r\n]/.test(text)) return { ok: false, applied, error: 'multiline' };
+      const cp = Number(op?.cellParaIdx ?? 0);
+      const startOffset = Number(op?.charOffset ?? 0);
+      const replace = Boolean(op?.replace);
+      // 칸별 경로의 위치 검증(getCursorRectInCell)은 조판이 필요해 배치 안에서는 범위 검사로 대신한다.
+      const cpc = wasm.getCellParagraphCount(sec, pp, ci, cell);
+      if (!(cp >= 0 && cp < cpc)) return { ok: false, applied, error: 'cellPara' };
+      const cur = genDocCellText(sec, pp, ci, cell, cp);
+      if (!(startOffset >= 0 && startOffset <= Array.from(cur).length)) return { ok: false, applied, error: 'offset' };
+      applied = true;
+      let off = startOffset;
+      if (replace) {
+        try { if (cur.length > 0) wasm.deleteTextInCell(sec, pp, ci, cell, cp, 0, cur.length); } catch { /* 칸별 경로와 같이 삽입은 진행 */ }
+        off = 0;
+      }
+      const from = off;
+      if (fontSize && chars.length > 1) {
+        wasm.insertTextInCell(sec, pp, ci, cell, cp, off, chars[0]);
+        genDocNormalizeCellPara(sec, pp, ci, cell, cp, fontSize);
+        off += 1;
+        const rest = chars.slice(1).join('');
+        wasm.insertTextInCell(sec, pp, ci, cell, cp, off, rest);
+        genDocNormalizeCellPara(sec, pp, ci, cell, cp);
+        off += chars.length - 1;
+      } else {
+        // 이어 붙이는 한 글자는 앞 글자 크기를 물려받는다(호스트 insertCellTextNormalized 와 같음).
+        const inherit = chars.length === 1 && startOffset > 0 && !replace;
+        if (text) wasm.insertTextInCell(sec, pp, ci, cell, cp, off, text);
+        genDocNormalizeCellPara(sec, pp, ci, cell, cp, inherit ? undefined : fontSize);
+        off += chars.length;
+      }
+      if (chars.length > 0) genDocUprightCellRange(sec, pp, ci, cell, cp, from, off);
+      return { ok: true, applied, end: { cellParaIndex: cp, charOffset: off } };
+    }
+    if (op?.kind === 'append') {
+      if (/[\r\n]/.test(text)) return { ok: false, applied, error: 'multiline' };
+      const split = Boolean(fontSize) && chars.length > 1;
+      const first = split ? chars[0] : text;
+      const parsed = JSON.parse(wasm.appendTextParagraphInCell(sec, pp, ci, cell, first)) as { cellParaIndex?: number };
+      const cp = Number(parsed?.cellParaIndex ?? -1);
+      if (cp < 0) return { ok: false, applied, error: 'append' };
+      applied = true;
+      // 칸별 'appendTextParagraphInCell' 과 같다: 새 문단만 검정·비굵게(+fontSize), 가운데·오른쪽 정렬은 양쪽으로.
+      if (first.length > 0) {
+        try {
+          const props: Record<string, unknown> = { textColor: '#000000', bold: false };
+          if (fontSize) props.fontSize = fontSize;
+          wasm.applyCharFormatInCell(sec, pp, ci, cell, cp, 0, first.length, JSON.stringify(props));
+        } catch { /* 서식 정규화 실패는 삽입 결과에 영향 없음 */ }
+        try {
+          const align = (wasm.getCellParaPropertiesAt(sec, pp, ci, cell, cp) as { alignment?: string })?.alignment;
+          if (align === 'center' || align === 'right') {
+            wasm.applyParaFormatInCell(sec, pp, ci, cell, cp, JSON.stringify({ alignment: 'justify' }));
+          }
+        } catch { /* 정렬 정규화 실패는 삽입 결과에 영향 없음 */ }
+      }
+      let end = text.length;
+      if (split) {
+        const off = chars[0].length;
+        const rest = chars.slice(1).join('');
+        wasm.insertTextInCell(sec, pp, ci, cell, cp, off, rest);
+        genDocNormalizeCellPara(sec, pp, ci, cell, cp);
+        end = off + Array.from(rest).length;
+      }
+      if (chars.length > 0) genDocUprightCellRange(sec, pp, ci, cell, cp, 0, end);
+      return { ok: true, applied, end: { cellParaIndex: cp, charOffset: end } };
+    }
+    return { ok: false, applied, error: 'kind' };
+  } catch (e: any) {
+    return { ok: false, applied, error: e?.message || String(e) };
+  }
+}
+
 function genDocRpc(method: string, params: any): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -2631,6 +2745,36 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
         } catch (e: any) {
           reply(undefined, e?.message || String(e));
         }
+        break;
+      }
+      // [genDOC patch 0018 / BAC-2208] 여러 칸 한 번에 쓰기 — 엔진 배치 1회 + 다시 그리기 1회. 위 genDocWriteCellOp 참조.
+      case 'writeCellsBatch': {
+        await initPromise;
+        const ops: any[] = Array.isArray(params?.ops) ? params.ops : [];
+        const results: GenDocCellWriteResult[] = [];
+        let batchError: string | undefined;
+        try {
+          wasm.runInBatch(() => {
+            for (const op of ops) results.push(genDocWriteCellOp(op));
+          });
+        } catch (e: any) {
+          // 칸 쓰기는 genDocWriteCellOp 이 각자 잡으므로 여기 오는 건 endBatch(조판) 실패다 — 쓰기는 이미 들어갔다.
+          batchError = e?.message || String(e);
+        }
+        if (results.some((r) => r.applied)) {
+          eventBus.emit('document-changed');
+          // 칸별 경로처럼 마지막으로 쓴 칸으로 캐럿을 옮겨 화면이 쓰는 자리를 따라가게 한다.
+          for (let i = ops.length - 1; i >= 0; i--) {
+            const r = results[i];
+            if (!r?.ok || !r.end) continue;
+            const o = ops[i];
+            try {
+              inputHandler?.scrollToCell(Number(o.sec ?? 0), Number(o.parentPara ?? 0), Number(o.ctrlIdx ?? 0), Number(o.cellIdx ?? 0), r.end.cellParaIndex, r.end.charOffset);
+            } catch { /* 스크롤 실패는 쓰기 결과에 영향 없음 */ }
+            break;
+          }
+        }
+        reply({ results, ...(batchError ? { batchError } : {}) });
         break;
       }
       // [genDOC patch 0017 / FE-1652] 셀 안 문단 지우기 — fromPara 부터 count 개. 문단 경계를 지우는 RPC 가
