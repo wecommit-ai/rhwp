@@ -1,5 +1,5 @@
 import type { CommandDef } from '../types';
-import { deleteAllGuideBoxes, findGuideBoxes } from '../../engine/guide-box';
+import { deleteAllGuideBoxes, findGuideBoxes, type GuideBox } from '../../engine/guide-box';
 import { deleteFormLines, type LineRef } from '../../engine/form-lines-delete';
 
 // [genDOC patch 0032 / FE-1893] 기능 플래그: 호스트가 iframe 주소에 ?guideBoxBulk=1 을 붙였을 때만 명령이 켜진다.
@@ -26,20 +26,22 @@ export const gendocCommands: CommandDef[] = [
     canExecute: (ctx) => ctx.hasDocument && ctx.isEditable && !ctx.isFormMode && formCleanupEnabled(),
     execute(services, params) {
       const ih = services.getInputHandler();
-      const p = params as { lines?: LineRef[]; onDone?: (n: number) => void } | undefined;
+      const p = params as { lines?: LineRef[]; boxes?: GuideBox[]; onDone?: (n: number) => void } | undefined;
       const done = (n: number) => p?.onDone?.(n);
       const lines = Array.isArray(p?.lines) ? p!.lines! : [];
-      if (!ih || lines.length === 0) return done(0);
+      const boxes = Array.isArray(p?.boxes) ? p!.boxes! : [];
+      if (!ih || (lines.length === 0 && boxes.length === 0)) return done(0);
       let removed = 0;
       ih.executeOperation({
         kind: 'snapshot',
         operationType: 'deleteFormLines',
         operation: (wasm) => {
-          removed = deleteFormLines(wasm as never, lines);
+          // 상자(칸 안 표)를 먼저 지운다 — 문단 번호는 바뀌지 않는다. 그 뒤 줄을 뒤에서 앞으로 지운다. 한 snapshot → Ctrl+Z 한 번.
+          removed = deleteAllGuideBoxes(wasm as never, boxes) + deleteFormLines(wasm as never, lines);
           return { sectionIndex: 0, paragraphIndex: 0, charOffset: 0 };
         },
       });
-      notice(removed > 0 ? `안내 ${removed}줄을 지웠어요. 되돌리려면 Ctrl+Z` : '지울 줄이 없어요');
+      notice(removed > 0 ? `안내 ${removed}곳을 지웠어요. 되돌리려면 Ctrl+Z` : '지울 안내가 없어요');
       done(removed);
     },
   },

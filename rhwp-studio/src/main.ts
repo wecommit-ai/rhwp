@@ -1,6 +1,7 @@
 import { setHostFontProvider, onHostFontsChanged, hasHostFontProvider, prepareHostFontCatalog, getHostFontState, localFontFaceKey, type LocalFontRecord } from '@/core/local-fonts';
 import { collectHostFontRequests } from '@/core/host-font-requests';
 import { buildInventory } from '@/engine/form-lines';
+import { findGuideBoxes } from '@/engine/guide-box';
 import { WasmBridge } from '@/core/wasm-bridge';
 import { installDocumentTitle } from '@/ui/document-title';
 import type { DocumentInfo, PageInfo } from '@/core/types';
@@ -3107,12 +3108,19 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
         try { reply({ lines: buildInventory(wasm as never) }); } catch (e: any) { reply(undefined, e?.message || String(e)); }
         break;
       }
+      // [patch 0035] 안내 상자(칸 안 표) 목록 읽기 — 읽기 전용.
+      case 'getGuideBoxes': {
+        await initPromise;
+        try { reply({ boxes: findGuideBoxes(wasm as never) }); } catch (e: any) { reply(undefined, e?.message || String(e)); }
+        break;
+      }
       // 지울 줄 목록을 받아 한 번의 snapshot 으로 지운다. 플래그(?formCleanup=1)가 꺼져 있으면 {ok:false,reason:'disabled'}.
       case 'deleteFormLines': {
         await initPromise;
         const res = await new Promise<{ ok: boolean; count?: number; reason?: string }>((resolve) => {
           const r = dispatcher.dispatchWithResult('gendoc:form-lines-delete', {
             lines: params?.lines,
+            boxes: params?.boxes,
             onDone: (n: number) => resolve({ ok: true, count: n }),
           });
           if (!r.ok) resolve({ ok: false, reason: r.reason });
