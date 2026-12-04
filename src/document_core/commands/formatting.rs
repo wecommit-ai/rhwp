@@ -1859,6 +1859,99 @@ impl DocumentCore {
         Ok("{\"ok\":true}".to_string())
     }
 
+    /// [genDOC 0030] `getCellParaPropertiesAt` 의 cellPath 변형 (중첩 표 지원).
+    /// flat 변형은 controlIndex/cellIndex/cellParaIndex 를 최외곽(cellPath[0]) 축으로 받아
+    /// 중첩 칸에서 **바깥 칸** 문단을 읽는다(줄 나눔 기준 등이 엉뚱한 값으로 보임).
+    pub fn get_cell_para_properties_at_by_path(
+        &mut self,
+        sec_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+    ) -> Result<String, HwpError> {
+        let id = self
+            .get_cell_paragraph_mut_by_path(sec_idx, parent_para_idx, path)?
+            .para_shape_id;
+        Ok(self.build_para_properties_json(id, sec_idx))
+    }
+
+    /// [genDOC 0030] `applyParaFormatInCell` 의 cellPath 변형. 깊이 1 은 flat 과 같다.
+    /// 깊이 ≥ 2 는 최내곽 칸 문단에 적용하고 그 칸 폭으로 다시 줄을 나눈다(탭·테두리 키는 다루지 않는다).
+    pub fn apply_para_format_in_cell_by_path_native(
+        &mut self,
+        sec_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        props_json: &str,
+    ) -> Result<String, HwpError> {
+        if path.len() == 1 {
+            let (c, ci, cp) = path[0];
+            return self.apply_para_format_in_cell_native(
+                sec_idx, parent_para_idx, c, ci, cp, props_json,
+            );
+        }
+        let mods = parse_para_shape_mods(props_json);
+        let base_id = self
+            .get_cell_paragraph_mut_by_path(sec_idx, parent_para_idx, path)?
+            .para_shape_id;
+        let new_id = self.document.find_or_create_para_shape(base_id, &mods);
+        self.set_cell_para_shape_id_by_path_native(sec_idx, parent_para_idx, path, new_id)
+    }
+
+    /// [genDOC 0030] `setCellParaShapeId`(undo 복원)의 cellPath 변형. 깊이 1 은 flat 과 같다.
+    pub fn set_cell_para_shape_id_by_path_native(
+        &mut self,
+        sec_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        para_shape_id: u16,
+    ) -> Result<String, HwpError> {
+        if path.len() == 1 {
+            let (c, ci, cp) = path[0];
+            return self.set_cell_para_shape_id_native(
+                sec_idx, parent_para_idx, c, ci, cp, para_shape_id,
+            );
+        }
+        if para_shape_id as usize >= self.document.doc_info.para_shapes.len() {
+            return Err(HwpError::RenderError(format!(
+                "문단 모양 ID {} 범위 초과 (총 {}개)",
+                para_shape_id,
+                self.document.doc_info.para_shapes.len()
+            )));
+        }
+        let old_id = self
+            .get_cell_paragraph_mut_by_path(sec_idx, parent_para_idx, path)?
+            .para_shape_id;
+        let affects_vpos = self
+            .document
+            .doc_info
+            .para_shapes
+            .get(old_id as usize)
+            .is_none_or(|old| {
+                cell_para_shape_affects_vpos(
+                    old,
+                    &self.document.doc_info.para_shapes[para_shape_id as usize],
+                )
+            });
+        let (old_indent, new_indent) = self.para_shape_indents(old_id, para_shape_id);
+        {
+            let cell_para = self.get_cell_paragraph_mut_by_path(sec_idx, parent_para_idx, path)?;
+            cell_para.para_shape_id = para_shape_id;
+            restamp_indentation(&mut cell_para.line_segs, old_indent, new_indent);
+            cell_para.cell_format_vpos_dirty |= affects_vpos;
+        }
+        let inner_cpi = path.last().map(|e| e.2).unwrap_or(0);
+        self.reflow_cell_paragraph_by_path(sec_idx, parent_para_idx, path, inner_cpi);
+        self.pending_cell_format_vpos |= affects_vpos;
+        self.mark_cell_control_dirty(sec_idx, parent_para_idx, path[0].0);
+        self.document.sections[sec_idx].raw_stream = None;
+        self.rebuild_section_deferred_in_batch(sec_idx);
+        self.event_log.push(DocumentEvent::ParaFormatChanged {
+            section: sec_idx,
+            para: parent_para_idx,
+        });
+        Ok("{\"ok\":true}".to_string())
+    }
+
     /// 문서 내 동일 style_id를 사용하는 기존 문단의 para_shape_id를 찾는다.
     fn find_reference_para_shape_for_style(&self, style_id: usize) -> Option<u16> {
         use crate::model::control::Control;
@@ -3168,5 +3261,37 @@ mod cell_reflow_width_tests {
             line_count > 1,
             "깊이 2 안쪽 셀 폭(200)으로 재래핑되면 40자가 여러 줄이어야 함 (실제 {line_count}줄)"
         );
+    }
+    /// [genDOC 0030] 깊이 2 — 문단 모양 조회·적용·복원이 바깥 칸이 아닌 최내곽 칸 문단을 대상으로 한다.
+    #[test]
+    fn para_format_by_path_targets_nested_inner_cell_not_outer() {
+        let (mut core, path) = core_with_nested_narrow_cell(&"A".repeat(40));
+        if core.document.doc_info.para_shapes.is_empty() {
+            core.document.doc_info.para_shapes.push(Default::default());
+        }
+        let kr = |c: &mut DocumentCore| -> i64 {
+            let j = c.get_cell_para_properties_at_by_path(0, 0, &path).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+            v["koreanBreakUnit"].as_i64().unwrap()
+        };
+        let before_id = core.get_cell_paragraph_mut_by_path(0, 0, &path).unwrap().para_shape_id;
+        let outer_id = {
+            let j = core.get_cell_para_properties_at_native(0, 0, path[0].0, path[0].1, path[0].2).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+            v["paraShapeId"].as_u64().unwrap()
+        };
+        assert_eq!(kr(&mut core), 0);
+        core.apply_para_format_in_cell_by_path_native(0, 0, &path, r#"{"koreanBreakUnit":1}"#)
+            .unwrap();
+        assert_eq!(kr(&mut core), 1, "최내곽 문단에 글자 단위가 적용돼야 함");
+        // 바깥 칸 문단은 그대로
+        let outer_after = {
+            let j = core.get_cell_para_properties_at_native(0, 0, path[0].0, path[0].1, path[0].2).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+            v["paraShapeId"].as_u64().unwrap()
+        };
+        assert_eq!(outer_id, outer_after);
+        core.set_cell_para_shape_id_by_path_native(0, 0, &path, before_id).unwrap();
+        assert_eq!(kr(&mut core), 0, "복원(undo)");
     }
 }

@@ -2582,7 +2582,24 @@ export class InputHandler {
   private getParaFormatTargetsForRange(start: DocumentPosition, end: DocumentPosition): ParaFormatTarget[] {
     if (this.cursor.isInHeaderFooter() || this.cursor.isInFootnote()) return [];
     if (start.isTextBox || end.isTextBox) return [];
-    if ((start.cellPath?.length ?? 0) > 1 || (end.cellPath?.length ?? 0) > 1) return [];
+    const sp = start.cellPath ?? [];
+    const ep = end.cellPath ?? [];
+    if (sp.length > 1 || ep.length > 1) {
+      // [genDOC 0030] 중첩 표: 같은 최내곽 칸 안의 문단만 대상으로 한다(칸이 다르면 기존처럼 안 함).
+      if (sp.length !== ep.length || start.parentParaIndex === undefined || start.parentParaIndex !== end.parentParaIndex
+        || start.sectionIndex !== end.sectionIndex) return [];
+      const head = (p: typeof sp) => JSON.stringify(p.slice(0, -1));
+      const sl = sp[sp.length - 1], el = ep[ep.length - 1];
+      if (head(sp) !== head(ep) || sl.controlIndex !== el.controlIndex || sl.cellIndex !== el.cellIndex) return [];
+      const targets: ParaFormatTarget[] = [];
+      for (let cp = Math.min(sl.cellParaIndex, el.cellParaIndex); cp <= Math.max(sl.cellParaIndex, el.cellParaIndex); cp++) {
+        targets.push({
+          kind: 'cellPath', sec: start.sectionIndex, parentPara: start.parentParaIndex,
+          pathJson: JSON.stringify([...sp.slice(0, -1), { ...sl, cellParaIndex: cp }]),
+        });
+      }
+      return targets;
+    }
 
     const startInCell = start.parentParaIndex !== undefined;
     const endInCell = end.parentParaIndex !== undefined;
@@ -6511,7 +6528,8 @@ export class InputHandler {
   /** 스타일 적용 (커맨드 시스템용) */
   applyStyle(styleId: number): void {
     try {
-      const targets = this.getParaFormatTargetsAtCursor();
+      // [genDOC 0030] 중첩 표 칸(cellPath)에는 스타일 ByPath API 가 없어 예전처럼 대상에서 뺀다.
+      const targets = this.getParaFormatTargetsAtCursor().filter((t) => t.kind !== 'cellPath');
       if (targets.length === 0) return;
       const cursorBefore = this.cursor.getPosition();
       const operation = (wasm: WasmBridge): DocumentPosition => {
@@ -6668,6 +6686,13 @@ export class InputHandler {
     }
     const pos = this.cursor.getPosition();
     if (pos.parentParaIndex !== undefined) {
+      // [genDOC 0030] 중첩 표는 최내곽 칸을 ...ByPath 로 읽는다. flat 인자는 최외곽 칸을 가리켜
+      // 줄 나눔 기준 등이 바깥 문단 값으로 보였다.
+      if ((pos.cellPath?.length ?? 0) > 1) {
+        return this.wasm.getCellParaPropertiesAtByPath(
+          pos.sectionIndex, pos.parentParaIndex, JSON.stringify(pos.cellPath),
+        );
+      }
       return this.wasm.getCellParaPropertiesAt(
         pos.sectionIndex, pos.parentParaIndex, pos.controlIndex!,
         pos.cellIndex!, pos.cellParaIndex!,

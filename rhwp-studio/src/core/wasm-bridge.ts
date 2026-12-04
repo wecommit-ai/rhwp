@@ -3022,6 +3022,22 @@ export class WasmBridge {
     return JSON.parse(this.doc.getCellParaPropertiesAt(sec, parentPara, controlIdx, cellIdx, cellParaIdx));
   }
 
+  /** getCellParaPropertiesAt 의 cellPath 변형 — 중첩 표 최내곽 칸 문단의 문단 속성 (genDOC 0030). */
+  getCellParaPropertiesAtByPath(sec: number, parentPara: number, pathJson: string): ParaProperties {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse((this.doc as any).getCellParaPropertiesAtByPath(sec, parentPara, pathJson));
+  }
+
+  applyParaFormatInCellByPath(sec: number, parentPara: number, pathJson: string, propsJson: string): string {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return (this.doc as any).applyParaFormatInCellByPath(sec, parentPara, pathJson, propsJson);
+  }
+
+  setCellParaShapeIdByPath(sec: number, parentPara: number, pathJson: string, paraShapeId: number): string {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return (this.doc as any).setCellParaShapeIdByPath(sec, parentPara, pathJson, paraShapeId);
+  }
+
   setNumberingRestart(sec: number, para: number, mode: number, startNum: number): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return (this.doc as any).setNumberingRestart(sec, para, mode, startNum);

@@ -1348,7 +1348,9 @@ export class ApplyCharFormatCommand implements EditCommand {
 
 export type ParaFormatTarget =
   | { kind: 'body'; sec: number; para: number }
-  | { kind: 'cell'; sec: number; parentPara: number; controlIdx: number; cellIdx: number; cellParaIdx: number };
+  | { kind: 'cell'; sec: number; parentPara: number; controlIdx: number; cellIdx: number; cellParaIdx: number }
+  // 중첩 표 최내곽 칸 문단(genDOC 0030). pathJson 의 마지막 엔트리 cellParaIndex 가 대상 문단.
+  | { kind: 'cellPath'; sec: number; parentPara: number; pathJson: string };
 
 interface ParaShapeHistoryEntry {
   target: ParaFormatTarget;
@@ -1359,6 +1361,8 @@ interface ParaShapeHistoryEntry {
 function getParaShapeId(wasm: WasmBridge, target: ParaFormatTarget): number {
   const props = target.kind === 'body'
     ? wasm.getParaPropertiesAt(target.sec, target.para)
+    : target.kind === 'cellPath'
+    ? wasm.getCellParaPropertiesAtByPath(target.sec, target.parentPara, target.pathJson)
     : wasm.getCellParaPropertiesAt(
         target.sec,
         target.parentPara,
@@ -1378,6 +1382,10 @@ function applyParaFormatToTarget(wasm: WasmBridge, target: ParaFormatTarget, pro
     wasm.applyParaFormat(target.sec, target.para, propsJson);
     return;
   }
+  if (target.kind === 'cellPath') {
+    wasm.applyParaFormatInCellByPath(target.sec, target.parentPara, target.pathJson, propsJson);
+    return;
+  }
   wasm.applyParaFormatInCell(
     target.sec,
     target.parentPara,
@@ -1391,6 +1399,10 @@ function applyParaFormatToTarget(wasm: WasmBridge, target: ParaFormatTarget, pro
 function restoreParaShapeId(wasm: WasmBridge, target: ParaFormatTarget, paraShapeId: number): void {
   if (target.kind === 'body') {
     wasm.setParaShapeId(target.sec, target.para, paraShapeId);
+    return;
+  }
+  if (target.kind === 'cellPath') {
+    wasm.setCellParaShapeIdByPath(target.sec, target.parentPara, target.pathJson, paraShapeId);
     return;
   }
   wasm.setCellParaShapeId(
