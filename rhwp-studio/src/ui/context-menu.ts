@@ -85,7 +85,10 @@ export class ContextMenu {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     if (x + rect.width > vw) x = vw - rect.width - 2;
-    if (y + rect.height > vh) y = vh - rect.height - 2;
+    // [genDOC patch 0033 / FE-1893] 아래 상태 막대(#status-bar)가 메뉴 맨 아래 항목(「표 지우기」)을 가렸다.
+    // 상태 막대 위쪽까지만 쓰고, 넘치면 클릭한 자리 위로 연다(위도 모자라면 상태 막대 위에 붙인다).
+    const bottom = vh - (document.getElementById('status-bar')?.getBoundingClientRect().height ?? 0);
+    if (y + rect.height > bottom) y = y - rect.height >= 0 ? y - rect.height : bottom - rect.height - 2;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     menu.style.left = `${x}px`;

@@ -3112,6 +3112,13 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
         reply(res);
         break;
       }
+      // [genDOC patch 0033 / FE-1893] 호스트 목차 이동 뒤 키보드 포커스를 편집기(숨은 textarea)로 옮긴다.
+      // 안 옮기면 포커스가 목차 버튼에 남아 바로 입력한 글이 문서에 안 들어간다.
+      case 'focusEditor': {
+        await initPromise;
+        try { window.focus(); inputHandler?.focus(); reply({ ok: Boolean(inputHandler) }); } catch (e: any) { reply(undefined, e?.message || String(e)); }
+        break;
+      }
       case 'reflowDocument': {
         // BAC-371(genDOC) — 호스트(autoDraft)가 대량 삽입 후 호출. 문서 전체를 강제 재배치(모든
         // 문단 lineseg 재계산 + vpos 0부터 재정렬 + recompose + paginate)해서 페이지 과다분할을 한 번에
