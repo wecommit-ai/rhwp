@@ -109,6 +109,7 @@ import type { EmbedRendererRuntimeRequestV1 } from '@/embed/rpc-router';
 import { enrichFontDecisionTrace } from '@/core/font-decision-trace';
 import { DocumentAgentController } from '@/document-agent/controller';
 import { initI18n, t } from '@/i18n/index.ts';
+import { MUTATING_METHODS } from '@/core/mutation-method-registry';
 
 // 언어팩 초기화 — 정적 마크업의 라벨을 결정된 로케일로 갱신한다. 카탈로그에 없는 키는
 // 원문(ko)으로 물러나므로 번역이 없는 상태에서도 화면은 도입 전과 같다.
@@ -131,6 +132,65 @@ const __genDocEmbed = (() => {
 })();
 if (!__genDocEmbed) {
   documentState.installBeforeUnload(window);
+}
+// [genDOC patch 0018 / BAC-2240] 실시간 공동 편집(Yjs).
+// ① 문서를 바꾸는 브리지 호출(바깥 호출만)마다 편집 번호를 올리고, 켜져 있으면 부모(호스트)에 gendoc:rhwp:mutation 을 보낸다.
+//    호스트 RPC 'coeditMutationEvents' {on} 로 켠다(기본 꺼짐). 목록은 mutation-method-registry 단일 출처.
+// ② 호스트가 원격 변경을 넣을 때(coeditCall)는 이벤트·번호를 올리지 않는다.
+let __genDocMutationEvents = false;
+let __genDocMutationSeq = 0;
+let __genDocApplyingRemote = false;
+// ③ 한글 조합(IME) 중에는 원격 변경을 넣지 않고(coeditCall 이 busy 로 거절) 알림도 미룬다. 조합 중 문서를 바꾸면
+//    조합 위치가 어긋나 「ㅎ한」처럼 글자가 깨진다. 조합이 끝나면 알림을 한 번 보낸다.
+let __genDocComposing = false;
+const postGenDocMutation = (method: string, ok: boolean) => {
+  if (!__genDocMutationEvents) return;
+  try {
+    window.parent.postMessage({ type: 'gendoc:rhwp:mutation', method, ok, seq: __genDocMutationSeq }, '*');
+  } catch {
+    /* 호스트 없음 — 무시 */
+  }
+};
+if (__genDocEmbed) {
+  document.addEventListener('compositionstart', () => { __genDocComposing = true; }, true);
+  document.addEventListener('compositionend', () => {
+    // 입력기가 마지막 글자를 넣은 뒤에 알린다.
+    setTimeout(() => { __genDocComposing = false; postGenDocMutation('compositionend', true); }, 0);
+  }, true);
+  let depth = 0;
+  const target = wasm as unknown as Record<string, unknown>;
+  for (const name of MUTATING_METHODS) {
+    const original = target[name];
+    if (typeof original !== 'function') continue;
+    target[name] = function (this: unknown, ...args: unknown[]) {
+      depth += 1;
+      let ok = false;
+      try {
+        const result = (original as (...a: unknown[]) => unknown).apply(wasm, args);
+        ok = true;
+        return result;
+      } finally {
+        depth -= 1;
+        if (depth === 0 && !__genDocApplyingRemote) {
+          __genDocMutationSeq += 1;
+          if (!__genDocComposing) postGenDocMutation(name, ok);
+        }
+      }
+    };
+  }
+  // 문서를 통째로 다시 열면(버전 복원 등) 편집 번호만 올린다 → 열기 전에 읽은 상태로 만든 원격 반영(coeditCall)은 거절된다.
+  // 알림은 보내지 않는다(호스트가 loadFile 응답을 보고 같은 문서인지 판단해 Y 를 맞춘다).
+  for (const name of ['loadDocument', 'loadDocumentWithPassword', 'createNewDocument']) {
+    const original = target[name];
+    if (typeof original !== 'function') continue;
+    target[name] = function (this: unknown, ...args: unknown[]) {
+      try {
+        return (original as (...a: unknown[]) => unknown).apply(wasm, args);
+      } finally {
+        __genDocMutationSeq += 1;
+      }
+    };
+  }
 }
 const autosaveManager = new AutosaveManager({
   exportBytes: () => wasm.exportHwp(),
@@ -2202,6 +2262,82 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
     };
     (async () => {
     switch (method) {
+      // [genDOC patch 0018 / BAC-2240] 뮤테이션 이벤트 켜기/끄기.
+      case 'coeditMutationEvents':
+        __genDocMutationEvents = Boolean(params?.on);
+        reply({ on: __genDocMutationEvents, seq: __genDocMutationSeq });
+        break;
+      // [genDOC patch 0018 / BAC-2240] 본문 모델: 구역별 문단 글자 + 글자 모양 run(의미 속성) + 문단 정렬/줄 간격 + 편집 번호.
+      // charShapeId 는 사람마다 새로 만들어지는 순서가 달라 공유 키로 못 쓴다 → 의미 속성으로 보낸다.
+      // 같은 규칙의 Node 구현: genDOC src/lib/realtime/rhwpEnginePortNode.ts (테스트용). 둘을 같이 고친다.
+      case 'coeditModel': {
+        await initPromise;
+        const propsById = new Map<number, Record<string, unknown>>();
+        const sections = [];
+        for (let sec = 0; sec < wasm.getSectionCount(); sec += 1) {
+          const paras = [];
+          for (let para = 0; para < wasm.getParagraphCount(sec); para += 1) {
+            const len = wasm.getParagraphLength(sec, para);
+            const text = len > 0 ? wasm.getTextRange(sec, para, 0, len) : '';
+            const runs = (len > 0 ? wasm.getCharShapeRuns(sec, para, 0, len) : []).map((r) => {
+              let props = propsById.get(r.charShapeId);
+              if (!props) {
+                const p = wasm.getCharPropertiesAt(sec, para, r.startOffset);
+                props = { b: p.bold, i: p.italic, u: p.underline, s: p.strikethrough, sz: p.fontSize, c: p.textColor, f: p.fontFamily };
+                propsById.set(r.charShapeId, props);
+              }
+              return { start: r.startOffset, end: r.endOffset, props };
+            });
+            const pp = wasm.getParaPropertiesAt(sec, para) as unknown as Record<string, unknown>;
+            // 줄 간격은 비율(Percent)일 때만 — 고정 값은 읽기 단위와 쓰기 단위가 달라 왕복이 안 된다.
+            const pinfo = pp.lineSpacingType === 'Percent'
+              ? { pa: pp.alignment, pl: Math.round(Number(pp.lineSpacing)), pt: 'Percent' }
+              : { pa: pp.alignment };
+            paras.push({ text, runs, para: pinfo });
+          }
+          sections.push({ paras });
+        }
+        reply({ sections, seq: __genDocMutationSeq, composing: __genDocComposing });
+        break;
+      }
+      // [genDOC patch 0018 / BAC-2240] 원격 변경 넣기. expectSeq 가 지금 편집 번호와 다르면(그 사이 사용자가 입력) 거절.
+      // 허용 호출만 실행하고, 글꼴 이름은 글꼴 id 로 바꾼다. 이벤트·번호는 올리지 않는다.
+      case 'coeditCall': {
+        await initPromise;
+        if (__genDocComposing || Number(params?.expectSeq) !== __genDocMutationSeq) {
+          reply({ ok: false, stale: true, busy: __genDocComposing, seq: __genDocMutationSeq });
+          break;
+        }
+        const allowed = new Set(['deleteRange', 'insertText', 'splitParagraph', 'applyCharFormat', 'applyParaFormat']);
+        const calls = (Array.isArray(params?.calls) ? params.calls : []) as Array<{ m: string; a: unknown[] }>;
+        let ok = true;
+        __genDocApplyingRemote = true;
+        try {
+          for (const call of calls) {
+            if (!allowed.has(call.m) || !Array.isArray(call.a)) { ok = false; continue; }
+            let args = call.a;
+            if (call.m === 'applyCharFormat') {
+              const props = JSON.parse(String(args[4] ?? '{}'));
+              if (typeof props.fontFamily === 'string') {
+                props.fontId = wasm.findOrCreateFontId(props.fontFamily);
+                delete props.fontFamily;
+              }
+              args = [...args.slice(0, 4), JSON.stringify(props)];
+            }
+            try {
+              (wasm as unknown as Record<string, (...a: unknown[]) => unknown>)[call.m](...args);
+            } catch (e) {
+              ok = false;
+              console.warn('[genDOC coeditCall]', call.m, e);
+            }
+          }
+        } finally {
+          __genDocApplyingRemote = false;
+        }
+        eventBus.emit('document-changed');
+        reply({ ok, seq: __genDocMutationSeq });
+        break;
+      }
       // [genDOC host integration] 빈 새 문서 생성 (호스트의 "새 문서" 진입점).
       case 'newDocument':
         await initPromise;
