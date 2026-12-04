@@ -297,6 +297,7 @@ function promoteCellSelectionDragCandidate(this: any, e: MouseEvent): boolean {
 }
 
 export function onClick(this: any, e: MouseEvent): void {
+  this._caretUntouched = false; // [genDOC BAC-2677]
   rememberHyperlinkClick(this, e);
   if ((this.wasm?.pageCount ?? 0) <= 0) {
     return;

@@ -702,6 +702,8 @@ function hitTestAfterPageScroll(
  */
 export function onKeyDown(this: any, e: KeyboardEvent): void {
   if (!this.active) return;
+  // [genDOC BAC-2677] 붙여넣기(Ctrl+V)·수정자 키만으로는 캐럿을 놓은 것으로 보지 않는다.
+  if (!e.ctrlKey && !e.metaKey && e.key !== 'Shift' && e.key !== 'Alt') this._caretUntouched = false;
 
   // 이전 셀 문자 단축키의 compositionend가 브라우저 focus 이동으로 누락됐더라도 다음
   // 물리 입력까지 억제 상태가 새지 않게 한다. 현재 S/M이면 아래 resolver가 다시 arm한다.
@@ -1957,6 +1959,12 @@ export function onPaste(this: any, e: ClipboardEvent): void {
   const hasSelection = this.cursor.hasSelection();
 
   const pos = this.cursor.getPosition();
+  // [genDOC BAC-2677] 문서를 연 뒤 칸을 클릭하기 전의 캐럿은 맨 위(0,0,0)다. 그대로 붙이면 글이 문서 맨 위(표 앞)로 들어간다.
+  if (this._caretUntouched && !hasSelection && pos.parentParaIndex === undefined &&
+      pos.sectionIndex === 0 && pos.paragraphIndex === 0 && pos.charOffset === 0) {
+    window.parent?.postMessage({ type: 'gendoc:rhwp:notice', text: '붙여넣을 칸을 먼저 클릭하세요' }, '*');
+    return;
+  }
   const clipboardData = e.clipboardData;
   const html = clipboardData?.getData('text/html') || '';
   const text = clipboardData?.getData('text/plain') || '';

@@ -4451,6 +4451,8 @@ export class InputHandler {
 
   /** 문서 로딩 후 저장된 캐럿 위치에 캐럿을 배치한다 */
   activateWithCaretPosition(): void {
+    // [genDOC BAC-2677] 문서를 열면 캐럿이 문서 맨 위로 잡힌다. 사용자가 클릭·키 입력하기 전엔 붙여넣기를 막는 표식.
+    (this as any)._caretUntouched = true;
     try {
       const savedPos = this.wasm.getCaretPosition();
       if (savedPos) {
@@ -6360,6 +6362,8 @@ export class InputHandler {
       const ref = this.cursor.getSelectedTableRef();
       if (!ref) return;
       if (ref.cellPath && ref.cellPath.length > 1) {
+        // [genDOC BAC-2677] 중첩 표는 지우지 않는다. 조용히 선택만 풀면 「지워지지 않는다」로 보여 이유를 알린다.
+        window.parent?.postMessage({ type: 'gendoc:rhwp:notice', text: '표 안에 든 표는 지울 수 없어요. 칸 안의 글만 지워 주세요' }, '*');
         this.cursor.moveOutOfSelectedTable();
         this.eventBus.emit('table-object-selection-changed', false);
         this.updateCaret();
