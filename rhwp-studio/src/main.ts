@@ -2926,6 +2926,14 @@ function genDocRpc(method: string, params: any): Promise<unknown> {
               if (typeof params?.fontSize === 'number' && params.fontSize > 0) props.fontSize = params.fontSize;
               wasm.applyCharFormatInCell(sec, parentPara, ctrlIdx, cellIdx, newIdx, 0, text.length, JSON.stringify(props));
             } catch { /* 서식 정규화 실패는 삽입 결과에 영향 없음 */ }
+            // [genDOC QA 10/22] 새 문단은 셀 첫 문단의 문단 모양을 물려받는다(patch 0001). 첫 문단이 가운데 정렬된
+            // 안내 상자 줄이면(모두의창업 1R Q1~Q4 답 칸) 답 문장이 가운데로 정렬됐다. 가운데·오른쪽이면 양쪽 정렬로 둔다.
+            try {
+              const align = (wasm.getCellParaPropertiesAt(sec, parentPara, ctrlIdx, cellIdx, newIdx) as { alignment?: string })?.alignment;
+              if (align === 'center' || align === 'right') {
+                wasm.applyParaFormatInCell(sec, parentPara, ctrlIdx, cellIdx, newIdx, JSON.stringify({ alignment: 'justify' }));
+              }
+            } catch { /* 정렬 정규화 실패는 삽입 결과에 영향 없음 */ }
           }
           eventBus.emit('document-changed');
           reply({ ok: newIdx >= 0, cellParaIndex: newIdx });
